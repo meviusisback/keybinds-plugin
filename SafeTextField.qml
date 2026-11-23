@@ -37,6 +37,12 @@ TextArea {
     implicitHeight: 40
     border.width: field.activeFocus ? 2 : 1
     color: field.palette.base
-    border.color: field.activeFocus ? field.palette.highlight : field.palette.mid
+    // Match the TextField this replaces, including its high-contrast border:
+    // Basic style uses the text color there so the field stays distinguishable
+    // when Qt.styleHints asks for high contrast.
+    border.color: field.activeFocus ? field.palette.highlight
+      : (Qt.styleHints.accessibility.contrastPreference === Qt.HighContrast
+         ? (field.enabled ? field.palette.text : field.palette.mid)
+         : field.palette.mid)
   }
 }
