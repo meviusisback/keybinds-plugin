@@ -393,10 +393,10 @@ Item {
   onOpenedChanged: {
     if (!opened) {
       keyRecorder.stopRecording()
-      // A hidden native field can retain keyboard focus (Qt 6.12 keeps the
-      // focus item across visibility changes), and a writable TextInput then
-      // pulls every clipboard offer on Wayland. Drop focus on close so the
-      // readOnly gate below cannot be bypassed by a stale focus item.
+      // A hidden field can retain keyboard focus (Qt 6.12 keeps the focus item
+      // across visibility changes). The TextEdit-based fields no longer read
+      // clipboard payloads, but dropping focus keeps the readOnly gate below
+      // honest and prevents stale input into an invisible surface.
       if (appSearchInput) appSearchInput.focus = false
       if (descInput) descInput.focus = false
       if (cmdInput) cmdInput.focus = false
@@ -549,12 +549,12 @@ Item {
           Layout.fillWidth: true
           spacing: Style.space(8)
 
-          TextField {
+          SafeTextField {
             id: appSearchInput
             Layout.fillWidth: true
-            // Inert until focused while this dialog is open and the field is
-            // actually visible: a writable TextInput makes Qt pull every
-            // clipboard offer, even behind a hidden surface.
+            // TextEdit-based: Qt never reads clipboard contents for paste
+            // availability. Stay read-only unless focused in a visible,
+            // opened dialog as defence in depth for ordinary input.
             readOnly: !activeFocus || !root.opened || !visible
             placeholderText: "Search installed apps (e.g. Firefox, Spotify, Ghostty)..."
             text: root.appSearchQuery
@@ -1370,7 +1370,7 @@ Item {
               font.bold: true
             }
 
-            TextField {
+            SafeTextField {
               id: descInput
               Layout.fillWidth: true
               readOnly: !activeFocus || !root.opened || !visible
@@ -1393,7 +1393,7 @@ Item {
               font.bold: true
             }
 
-            TextField {
+            SafeTextField {
               id: cmdInput
               Layout.fillWidth: true
               readOnly: !activeFocus || !root.opened || !visible

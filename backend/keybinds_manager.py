@@ -2883,7 +2883,7 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
                         preserve_entry=None, previous_entry=None, override_keys=None,
                         require_absent=None, require_removal=False,
                         no_duplicate_keys=None, unbind_at_end=False,
-                        remove_unbinds_only=None):
+                        remove_unbinds_only=None, unbinds_at_end=None):
     """
     Safely modify ~/.config/hypr/bindings.lua.
     Preserves comments and mouse bindings, ensures clean formatted sections.
@@ -2914,6 +2914,13 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
 
     ``remove_unbinds_only``: chords whose hl.unbind statements are removed while
     their o.bind statements stay (what Enable needs after the above).
+
+    ``unbinds_at_end``: chords to re-emit as trailing unbinds IN THIS SAME write.
+    Editing a disabled row used to write the bind in one call and restore its
+    unbind in a second; when the first write pushed the file past
+    MAX_FILE_BYTES the second call's bounded read refused its own input, leaving
+    a live bind with no unbind while the panel reported "Not saved". One write
+    closes that window: either the whole edit lands or nothing does.
     """
     cfg_dir = os.path.dirname(USER_BINDINGS_PATH)
     preserve_identity = _written_bind_identity(preserve_entry) if preserve_entry else None
@@ -3320,6 +3327,34 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
         if 0 <= pos < len(new_lines):
             new_lines.insert(pos, new_lines.pop())
 
+    if unbinds_at_end:
+        # Restore the disable unbind in the SAME write as the bind it disables.
+        # A second write re-read the file first: once the bind pushed it past
+        # MAX_FILE_BYTES that read refused the input, so the file kept the new
+        # binding without its unbind while the UI said "Not saved" - after the
+        # next compositor reload the shortcut ran the formerly disabled action.
+        # Only an unbind BELOW the last bind actually disables the chord, so use
+        # the same "already emitted" rule as the unbind_at_end path above.
+        for k in unbinds_at_end:
+            norm_k = normalize_key_chord(k)
+            if not norm_k:
+                continue
+            line_str = f'hl.unbind("{norm_k}")'
+            units = list(_lua_units(new_lines))
+            last_bind_index = -1
+            for idx, (_u, text, is_comment) in enumerate(units):
+                if is_comment or not text:
+                    continue
+                if _bind_head(text):
+                    last_bind_index = idx
+            already_emitted = any(
+                idx > last_bind_index and not is_comment and text
+                and _search_in_code(re.escape(line_str), text)
+                for idx, (_u, text, is_comment) in enumerate(units)
+            )
+            if not already_emitted:
+                new_lines.append(line_str)
+
     # Fail closed: prove the intended change is really in the output. A file
     # whose statements cannot be isolated (an unbalanced bracket above the
     # binds, a hand-formatted multi-statement line) used to be written back
@@ -3435,9 +3470,19 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
     # in it, and no shape check of ours can promise a parser's verdict.
     _assert_lua_compiles(newline.join(final_output), existing_content)
 
+    final_content = bom + newline.join(final_output) + newline
+    # Refuse an output the next write could not read back. The keep-disabled edit
+    # used to learn this only on its SECOND write, after the first had already
+    # committed a live bind without its unbind; refusing here makes the edit
+    # atomic - the caller reports "Not saved" and the file is byte-identical.
+    if len(final_content.encode("utf-8")) > MAX_FILE_BYTES:
+        raise ValueError(
+            f"the edited bindings file would exceed the {MAX_FILE_BYTES}-byte "
+            "cap, refusing to write")
+
     # A command that changes nothing must not rewrite bytes: `enable` on a chord
     # with no unbind collapsed the file's blank lines and replaced the inode.
-    if exists and (bom + newline.join(final_output) + newline) == original_content_for_backup:
+    if exists and final_content == original_content_for_backup:
         return {"success": True, "key": None, "message": "no change"}
 
     if exists:
@@ -3479,7 +3524,7 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
             except OSError:
                 pass
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(bom + newline.join(final_output) + newline)
+            f.write(final_content)
             f.flush()
             os.fsync(f.fileno())
         if os.path.islink(temp_file):
@@ -3814,19 +3859,16 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
                             # made Edit on that row impossible.
                             no_duplicate_keys=([norm_key]
                                                if (in_place and previous_entry
-                                                   and _row_in_file(previous_entry)) else []))
+                                                   and _row_in_file(previous_entry)) else []),
+                            # Editing a row that was switched off must not switch it
+                            # on: re-emit its unbind AFTER the bind (the shadow unbind
+                            # that hides a default stays at the top). This is part of
+                            # the SAME write: a separate second write used to fail on
+                            # an oversized file after the first had already committed
+                            # a live bind with no unbind, while reporting "Not saved".
+                            unbinds_at_end=[norm_key] if keep_disabled else None)
     except ValueError as e:
         return {"success": False, "error": str(e)}
-    if keep_disabled:
-        # Editing a row that was switched off must not switch it on: the only
-        # reachable control on a disabled row is Edit, and a save silently
-        # re-enabled the shortcut. Emit the unbind again, AFTER the bind (the
-        # shadow unbind that hides the default stays where it is).
-        try:
-            write_user_bindings(unbinds_to_add=[norm_key], keys_to_remove=[],
-                                unbind_at_end=True)
-        except ValueError as e:
-            return {"success": False, "error": str(e)}
     reload_status = reload_hyprland()
 
     return {

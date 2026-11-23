@@ -182,7 +182,8 @@ Item {
   }
 
   // Called by the dialog when it closes: a hidden field that keeps activeFocus
-  // stays writable and makes Qt pull every clipboard offer on Wayland.
+  // stays writable. TextEdit-based fields no longer read clipboard payloads,
+  // but clearing focus keeps the readOnly gate and input state coherent.
   function clearFocus() {
     if (manualKeyField) manualKeyField.focus = false
   }
@@ -469,11 +470,11 @@ Item {
         font.bold: true
       }
 
-      TextField {
+      SafeTextField {
         id: manualKeyField
         Layout.preferredWidth: Style.space(110)
-        // Inert while hidden: a writable TextInput pulls clipboard offers even
-        // when its surface is closed.
+        // TextEdit-based: Qt never reads clipboard contents for paste
+        // availability. Read-only when unfocused or hidden as defence in depth.
         readOnly: !activeFocus || !visible
         text: root.mainKey
         placeholderText: "e.g. A, TAB"

@@ -2219,6 +2219,27 @@ class TestRoundThirteenRegressions(TestRoundTwelveRegressions):
         self.assertEqual(text.count('hl.unbind("' + key + '")'), 2, text)
         self.assertIn(key, keybinds_manager._chords_disabled_by_unbind())
 
+    def test_a_keep_disabled_edit_near_the_cap_is_atomic(self):
+        # The edit used to be two writes: the bind landed, then the second write
+        # re-read the now-oversized file, refused it, and left a LIVE bind with
+        # its disabling unbind missing while the UI reported "Not saved".
+        key = "SUPER + F"
+        padding = "-- " + ("a" * (keybinds_manager.MAX_FILE_BYTES - 200)) + "\n"
+        self._write(padding
+                    + 'o.bind("' + key + '", "Old", "old-cmd")\n'
+                    + 'hl.unbind("' + key + '")\n')
+        with open(self.path, "rb") as f:
+            before = f.read()
+        res = keybinds_manager.set_keybinding(
+            key, "Renamed", "new-cmd-" + ("y" * 300),
+            old_key=key, old_description="Old", old_command="old-cmd",
+            keep_disabled=True)
+        self.assertFalse(res["success"], res)
+        self.assertIn("byte cap", res["error"])
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), before)   # not one byte changed
+        self.assertNotIn("new-cmd", self._read())
+
 
 class TestRoundFifteenEnableAndBinaries(TestRoundTwelveRegressions):
     """Fifteenth round: Enable must work on the shapes users actually have."""

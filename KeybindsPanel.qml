@@ -856,18 +856,17 @@ Item {
             Layout.fillWidth: true
             Layout.preferredHeight: Style.space(38)
 
-            TextField {
+            SafeTextField {
               id: searchInput
               anchors.fill: parent
               placeholderText: root.recordingSearch
                 ? "Listening... Press any shortcut combination (e.g. CTRL + O)"
                 : "Search shortcuts, actions, commands..."
               text: root.searchQuery
-              // Qt's TextInput probes the clipboard (and on Wayland pulls the
-              // whole offer body) on every clipboard change while writable.
-              // Stay read-only until the user focuses this field while the
-              // panel is actually open and the field is visible: hidden
-              // surfaces keep their focus item.
+              // TextEdit-based: Qt only checks the offer's advertised formats,
+              // never its contents, so no clipboard change can pull the payload.
+              // Stay read-only unless focused while the panel is actually open
+              // and the field is visible, as defence in depth for normal input.
               readOnly: !activeFocus || !root.opened || !visible
               onTextChanged: root.searchQuery = text
 
