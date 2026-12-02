@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Visual keyboard badge for rendering shortcut combinations (e.g. SUPER + SHIFT + RETURN)
@@ -7,10 +8,10 @@ Item {
   id: root
 
   property string keyText: ""
-  property color foreground: Color.foreground
-  property color accent: Color.accent
-  property color keyBackground: Util.alpha(Color.foreground, 0.08)
-  property color keyBorder: Util.alpha(Color.foreground, 0.22)
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
+  property color keyBackground: Util.alpha(Commons.Color.foreground, 0.08)
+  property color keyBorder: Util.alpha(Commons.Color.foreground, 0.22)
   property real fontSize: Style.font.caption
   property bool highlighted: false
 

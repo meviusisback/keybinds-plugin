@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // Modal dialog for adding or modifying a keybinding
@@ -45,10 +46,10 @@ Item {
   property string workspaceSubAction: "switch" // "switch" | "move" | "silent"
   property string workspaceTarget: ""
 
-  property color background: Color.background
-  property color foreground: Color.foreground
-  property color accent: Color.accent
-  property color urgent: Color.urgent
+  property color background: Commons.Color.background
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
+  property color urgent: Commons.Color.urgent
 
   signal saved(string key, string description, string command, string action, string oldKey, bool overrideConflict, string oldTitle, string oldCommand, string oldDispatcher)
   signal canceled()
