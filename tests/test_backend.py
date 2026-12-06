@@ -43,9 +43,15 @@ def _trusted_test_luac_bases():
         pass
     bases.append(os.environ.get("XDG_RUNTIME_DIR"))
     bases.append(os.path.join("/run/user", str(os.getuid())))
+    bases.append(os.environ.get("TMPDIR"))
     bases.append(_REAL_HOME)
     bases.append(str(pathlib.Path(__file__).resolve().parent.parent))
     bases.append(os.getcwd())
+    # Common writable roots on CI/container hosts; each is only used if the
+    # resolver accepts the created directory's ancestry. /usr/local/bin and
+    # /usr/bin matter when the sandbox runs as root with HOME under /tmp.
+    bases.extend(("/workspace", "/github/workspace", "/app", "/builds", "/opt",
+                  "/usr/local/bin", "/usr/bin"))
     if os.geteuid() == 0:
         # Root can use a cleaned-up temp dir directly under /, whose ancestors
         # are all root-owned.
@@ -58,57 +64,86 @@ def _trusted_test_luac_bases():
         yield base
 
 
+def _luac_source_candidates():
+    """Every plausible luac donor, trusted or not: copying bytes needs only read."""
+    seen = set()
+    for name in keybinds_manager.LUAC_NAMES:
+        found = shutil.which(name)
+        if found and found not in seen:
+            seen.add(found)
+            yield found
+    for path in ("/usr/bin/luac", "/usr/local/bin/luac", "/bin/luac"):
+        if path not in seen and os.path.isfile(path):
+            seen.add(path)
+            yield path
+
+
+_TRUSTED_TEST_LUAC_SOURCE = ""
+_TRUSTED_TEST_LUAC_PATH = ""
+_TRUSTED_TEST_LUAC_REASON = ""
+
+
 def _install_trusted_test_luac():
     """Give the suite a compiler the security resolver accepts.
 
     The compile gate is mandatory now, so write tests need a trusted luac. Some
     hosts have luac in a directory owned by a third party (the security sandbox's
-    /usr/bin is owned by nobody); the production resolver rightly refuses that,
-    so copy the real binary into any writable user-owned directory whose whole
-    ancestry passes the same resolver, and put it first on PATH for tests only.
-    Returns the real path (for the report), or "" when no trusted location exists.
+    /usr/bin is owned by nobody); the production resolver rightly refuses that
+    as an executable, but copying its bytes needs no trust in the donor at all.
+    Copy it into any writable user-owned directory whose whole ancestry passes
+    the resolver, then verify the COPY's own mode/ownership/ancestry and exec
+    that copy. Returns a reason string when provisioning is impossible.
     """
-    if keybinds_manager._trusted_binary("luac"):
-        return keybinds_manager._trusted_binary("luac")
-    real = next((shutil.which(n) for n in keybinds_manager.LUAC_NAMES
-                 if shutil.which(n)), "")
-    if not real:
+    global _TRUSTED_TEST_LUAC_SOURCE, _TRUSTED_TEST_LUAC_PATH
+    already = keybinds_manager._trusted_binary("luac")
+    if already:
+        _TRUSTED_TEST_LUAC_PATH = already
+        _TRUSTED_TEST_LUAC_SOURCE = already
         return ""
+    sources = list(_luac_source_candidates())
+    if not sources:
+        return "no luac binary found on PATH or in /usr/bin, /usr/local/bin, /bin"
+    reasons = []
     for base in _trusted_test_luac_bases():
         try:
             bin_dir = tempfile.mkdtemp(prefix="keybinds-test-bin-", dir=base)
-        except OSError:
+        except OSError as exc:
+            reasons.append("%s: cannot create temp dir (%s)" % (base, exc))
             continue
-        target = os.path.join(bin_dir, "luac")
-        try:
-            shutil.copyfile(real, target)
-            os.chmod(target, 0o755)
-        except OSError:
-            shutil.rmtree(bin_dir, ignore_errors=True)
-            continue
-        if keybinds_manager._binary_is_trusted(target):
-            os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
-            atexit.register(lambda: shutil.rmtree(bin_dir, ignore_errors=True))
-            return real
+        for real in sources:
+            target = os.path.join(bin_dir, "luac")
+            try:
+                shutil.copyfile(real, target)
+                os.chmod(target, 0o755)
+            except OSError as exc:
+                reasons.append("copy %s -> %s failed (%s)" % (real, base, exc))
+                continue
+            # The SOURCE is deliberately not trust-checked (copying bytes does
+            # not require trusting the donor directory); the COPY is.
+            trusted = keybinds_manager._binary_is_trusted(target)
+            if trusted:
+                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+                atexit.register(lambda: shutil.rmtree(bin_dir, ignore_errors=True))
+                _TRUSTED_TEST_LUAC_SOURCE = real
+                _TRUSTED_TEST_LUAC_PATH = trusted
+                return ""
+            reasons.append("copy from %s in %s is still untrusted" % (real, base))
         shutil.rmtree(bin_dir, ignore_errors=True)
-    sys.stderr.write(
-        "keybinds tests: no trusted luac could be provisioned (the installed "
-        "binary is %r, whose path is not trusted); write tests will skip\n"
-        % (real,))
-    return ""
+    return "no trusted destination accepted: " + "; ".join(reasons[:8])
 
 
-_TRUSTED_TEST_LUAC = _install_trusted_test_luac()
+_TRUSTED_TEST_LUAC_REASON = _install_trusted_test_luac()
+_TRUSTED_TEST_LUAC = _TRUSTED_TEST_LUAC_PATH
 
 
 def setUpModule():
     # If the mandatory compile gate cannot be given a trusted compiler on this
-    # host, every write test would fail for a harness reason. Skip loudly rather
-    # than report those as code failures; on a normal host this is a no-op.
+    # host, a zero-test "OK" would hide it. Raise an ordinary error so discovery
+    # reports a real failure and exits non-zero (never a silent green run).
     if not _TRUSTED_TEST_LUAC:
-        raise unittest.SkipTest(
+        raise RuntimeError(
             "harness: no trusted luac could be provisioned for the mandatory "
-            "compile gate; install lua/luac in a user-owned directory")
+            "compile gate: " + (_TRUSTED_TEST_LUAC_REASON or "unknown reason"))
 
 
 class TestKeybindsBackend(unittest.TestCase):
