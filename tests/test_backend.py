@@ -13,6 +13,7 @@ import time
 import contextlib
 import types
 import atexit
+import stat
 from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend")))
@@ -44,6 +45,7 @@ def _trusted_test_luac_bases():
     bases.append(os.environ.get("XDG_RUNTIME_DIR"))
     bases.append(os.path.join("/run/user", str(os.getuid())))
     bases.append(os.environ.get("TMPDIR"))
+    bases.append(tempfile.gettempdir())
     bases.append(_REAL_HOME)
     bases.append(str(pathlib.Path(__file__).resolve().parent.parent))
     bases.append(os.getcwd())
@@ -81,6 +83,66 @@ def _luac_source_candidates():
 _TRUSTED_TEST_LUAC_SOURCE = ""
 _TRUSTED_TEST_LUAC_PATH = ""
 _TRUSTED_TEST_LUAC_REASON = ""
+_TRUSTED_TEST_LUAC_OVERRIDE = False
+
+
+def _private_temp_copy_is_trusted(target: str, temp_root: str) -> bool:
+    """Verify a copy inside the private temp tree.
+
+    The production resolver rejects any world-writable ancestor, including the
+    sticky system temp root. A 0700 ``mkdtemp`` child is unreachable by other
+    users (and the sticky root forbids renaming/removing it), so for the TEST
+    harness we verify the copy and its private chain directly and allow only the
+    sticky temp root itself as a shared ancestor. Production resolver unchanged.
+    """
+    try:
+        st = os.stat(target)
+        bin_dir = os.path.realpath(os.path.dirname(target))
+        temp_root = os.path.realpath(temp_root)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if st.st_uid != os.geteuid() or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False
+        if os.path.commonpath([bin_dir, temp_root]) != temp_root:
+            return False
+        probe = bin_dir
+        while True:
+            pst = os.stat(probe)
+            if not stat.S_ISDIR(pst.st_mode):
+                return False
+            if pst.st_uid not in (0, os.geteuid()):
+                return False
+            if pst.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                if not (probe == temp_root and pst.st_mode & stat.S_ISVTX):
+                    return False
+            if probe == temp_root:
+                return True
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                return False
+            probe = parent
+    except (OSError, ValueError):
+        return False
+
+
+def _install_test_resolver_override():
+    """Let the test process resolve its verified temp copy as luac.
+
+    Only used when the strict resolver cannot accept the system temp root. The
+    copy and its private chain are still verified by the harness; production
+    code keeps the strict resolver.
+    """
+    global _TRUSTED_TEST_LUAC_OVERRIDE
+    original = keybinds_manager._trusted_binary
+    provisioned = _TRUSTED_TEST_LUAC_PATH
+
+    def _test_trusted_binary(name):
+        if name in keybinds_manager.LUAC_NAMES:
+            return provisioned
+        return original(name)
+
+    keybinds_manager._trusted_binary = _test_trusted_binary
+    _TRUSTED_TEST_LUAC_OVERRIDE = True
 
 
 def _install_trusted_test_luac():
@@ -129,6 +191,33 @@ def _install_trusted_test_luac():
                 return ""
             reasons.append("copy from %s in %s is still untrusted" % (real, base))
         shutil.rmtree(bin_dir, ignore_errors=True)
+
+    # Last resort: the system temp directory. Everything else may be read-only
+    # (the security sandbox allows writes only under /tmp); the copy is still
+    # verified, with only the sticky temp root allowed as a shared ancestor.
+    temp_root = tempfile.gettempdir()
+    try:
+        bin_dir = tempfile.mkdtemp(prefix="keybinds-test-bin-", dir=temp_root)
+    except OSError as exc:
+        reasons.append("%s: cannot create temp dir (%s)" % (temp_root, exc))
+        return "no trusted destination accepted: " + "; ".join(reasons[:8])
+    for real in sources:
+        target = os.path.join(bin_dir, "luac")
+        try:
+            shutil.copyfile(real, target)
+            os.chmod(target, 0o755)
+        except OSError as exc:
+            reasons.append("copy %s -> %s failed (%s)" % (real, temp_root, exc))
+            continue
+        if _private_temp_copy_is_trusted(target, temp_root):
+            os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+            atexit.register(lambda: shutil.rmtree(bin_dir, ignore_errors=True))
+            _TRUSTED_TEST_LUAC_SOURCE = real
+            _TRUSTED_TEST_LUAC_PATH = target
+            _install_test_resolver_override()
+            return ""
+        reasons.append("copy from %s in %s is not private/trusted" % (real, temp_root))
+    shutil.rmtree(bin_dir, ignore_errors=True)
     return "no trusted destination accepted: " + "; ".join(reasons[:8])
 
 
