@@ -107,6 +107,7 @@ omarchy-keybinds reload
 - Omarchy Linux with Hyprland (bindings live in `~/.config/hypr/bindings.lua`; reload via `hyprctl`)
 - Quickshell / QML shell for the graphical frontend
 - Python 3.10+ (backend engine, standard library)
+- A trusted Lua compiler (`lua`/`luac`, e.g. the `lua` package) for saving bindings: every save is compiled with `luac -p` before it is committed, and a host without one refuses the save instead of writing it unchecked
 
 ## Configuration
 

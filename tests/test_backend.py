@@ -31,25 +31,50 @@ tempfile.tempdir = _TEST_TMP
 atexit.register(_TEST_SANDBOX.cleanup)
 
 
+import pwd
+
+
+def _trusted_test_luac_bases():
+    """Directories whose whole ancestry the production resolver may accept."""
+    bases = []
+    try:
+        bases.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, OSError):
+        pass
+    bases.append(os.environ.get("XDG_RUNTIME_DIR"))
+    bases.append(os.path.join("/run/user", str(os.getuid())))
+    bases.append(_REAL_HOME)
+    bases.append(str(pathlib.Path(__file__).resolve().parent.parent))
+    bases.append(os.getcwd())
+    if os.geteuid() == 0:
+        # Root can use a cleaned-up temp dir directly under /, whose ancestors
+        # are all root-owned.
+        bases.append("/")
+    seen = set()
+    for base in bases:
+        if not base or base in seen or not os.path.isdir(base):
+            continue
+        seen.add(base)
+        yield base
+
+
 def _install_trusted_test_luac():
     """Give the suite a compiler the security resolver accepts.
 
     The compile gate is mandatory now, so write tests need a trusted luac. Some
     hosts have luac in a directory owned by a third party (the security sandbox's
     /usr/bin is owned by nobody); the production resolver rightly refuses that,
-    so copy the real binary into a user-owned directory under the real HOME and
-    put that first on PATH for tests only.
+    so copy the real binary into any writable user-owned directory whose whole
+    ancestry passes the same resolver, and put it first on PATH for tests only.
+    Returns the real path (for the report), or "" when no trusted location exists.
     """
     if keybinds_manager._trusted_binary("luac"):
-        return
+        return keybinds_manager._trusted_binary("luac")
     real = next((shutil.which(n) for n in keybinds_manager.LUAC_NAMES
                  if shutil.which(n)), "")
     if not real:
-        return
-    repo_root = str(pathlib.Path(__file__).resolve().parent.parent)
-    for base in (_REAL_HOME, repo_root):
-        if not base or not os.path.isdir(base):
-            continue
+        return ""
+    for base in _trusted_test_luac_bases():
         try:
             bin_dir = tempfile.mkdtemp(prefix="keybinds-test-bin-", dir=base)
         except OSError:
@@ -64,11 +89,26 @@ def _install_trusted_test_luac():
         if keybinds_manager._binary_is_trusted(target):
             os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
             atexit.register(lambda: shutil.rmtree(bin_dir, ignore_errors=True))
-            return
+            return real
         shutil.rmtree(bin_dir, ignore_errors=True)
+    sys.stderr.write(
+        "keybinds tests: no trusted luac could be provisioned (the installed "
+        "binary is %r, whose path is not trusted); write tests will skip\n"
+        % (real,))
+    return ""
 
 
-_install_trusted_test_luac()
+_TRUSTED_TEST_LUAC = _install_trusted_test_luac()
+
+
+def setUpModule():
+    # If the mandatory compile gate cannot be given a trusted compiler on this
+    # host, every write test would fail for a harness reason. Skip loudly rather
+    # than report those as code failures; on a normal host this is a no-op.
+    if not _TRUSTED_TEST_LUAC:
+        raise unittest.SkipTest(
+            "harness: no trusted luac could be provisioned for the mandatory "
+            "compile gate; install lua/luac in a user-owned directory")
 
 
 class TestKeybindsBackend(unittest.TestCase):
@@ -3564,10 +3604,18 @@ class TestHancoreGuardDeletionSweep(unittest.TestCase):
 
     def _assert_guard_is_required(self, name, patcher):
         control = self._run_named(name)
+        if control.skipped:
+            # A harness condition (no trusted compiler, etc.) is not evidence
+            # that the guard works; skip the sweep loudly instead of passing.
+            self.skipTest("harness skipped %s: %s"
+                          % (name, control.skipped[0][1]))
         self.assertEqual([], control.failures + control.errors,
                          f"{name} should pass with its guard in place")
         with patcher:
             broken = self._run_named(name)
+        if broken.skipped and not (broken.failures or broken.errors):
+            self.skipTest("harness skipped the guard-removal run of %s: %s"
+                          % (name, broken.skipped[0][1]))
         self.assertTrue(broken.failures or broken.errors,
                         f"deleting the guard did not make {name} fail")
 
