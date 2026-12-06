@@ -11,10 +11,23 @@ import io
 import subprocess
 import time
 import contextlib
+import types
+import atexit
 from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend")))
 import keybinds_manager
+
+# The writer deliberately refuses paths outside $HOME. Run the whole suite
+# inside a throwaway HOME and point tempfile at a directory inside it, so every
+# fixture satisfies the real containment guard instead of the guard being
+# weakened for tests.
+_TEST_SANDBOX = tempfile.TemporaryDirectory(prefix="keybinds-tests-")
+os.environ["HOME"] = _TEST_SANDBOX.name
+_TEST_TMP = os.path.join(_TEST_SANDBOX.name, "tmp")
+os.makedirs(_TEST_TMP, exist_ok=True)
+tempfile.tempdir = _TEST_TMP
+atexit.register(_TEST_SANDBOX.cleanup)
 
 
 class TestKeybindsBackend(unittest.TestCase):
@@ -2727,7 +2740,8 @@ class TestRoundTwentyArgvAndOutputBounds(unittest.TestCase):
 
     def test_set_reads_the_payload_from_stdin(self):
         payload = {"key": "SUPER + F13", "description": "Secret",
-                   "command": "run --token=stdin-only"}
+                   "command": "run --token=stdin-only",
+                   "expected_stamp": keybinds_manager.compute_file_stamp(str(self.path))}
         code, out = self._call_main(["keybinds_manager.py", "set"],
                                     json.dumps(payload) + "\n")
         self.assertEqual(code, 0, out)
@@ -2758,10 +2772,42 @@ class TestRoundTwentyArgvAndOutputBounds(unittest.TestCase):
                 ("disable", {"key": "SUPER + F13", "description": "d"}),
                 ("enable", {"key": "SUPER + F13"})):
             with self.subTest(verb):
+                payload["expected_stamp"] = keybinds_manager.compute_file_stamp(str(self.path))
                 code, out = self._call_main(
                     ["keybinds_manager.py", verb], json.dumps(payload) + "\n")
                 self.assertEqual(code, 0, out)
                 self.assertIn("success", json.loads(out))
+
+    def test_write_verbs_refuse_a_payload_without_a_stamp(self):
+        for verb, payload in (
+                ("set", {"key": "SUPER + F13", "command": "true"}),
+                ("reset", {"key": "SUPER + F13"}),
+                ("disable", {"key": "SUPER + F13"}),
+                ("enable", {"key": "SUPER + F13"})):
+            with self.subTest(verb):
+                code, out = self._call_main(
+                    ["keybinds_manager.py", verb], json.dumps(payload) + "\n")
+                self.assertEqual(code, 1, out)
+                self.assertFalse(json.loads(out)["success"], out)
+                self.assertIn("expected_stamp is required",
+                              json.loads(out)["error"])
+
+    def test_override_is_a_dedicated_cli_verb(self):
+        self.path.write_text('o.bind("SUPER + F13", "Close", "a")\n',
+                             encoding="utf-8")
+        payload = {"key": "SUPER + F13", "description": "Mine", "command": "mine",
+                   "expected_stamp": keybinds_manager.compute_file_stamp(
+                       str(self.path))}
+        code, out = self._call_main(["keybinds_manager.py", "set"],
+                                    json.dumps(payload) + "\n")
+        self.assertEqual(code, 1, out)
+        self.assertTrue(json.loads(out)["occupied"], out)
+        self.assertIn("Close", self.path.read_text())
+        code, out = self._call_main(["keybinds_manager.py", "override"],
+                                    json.dumps(payload) + "\n")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(json.loads(out)["success"], out)
+        self.assertNotIn('"Close"', self.path.read_text())
 
     def test_a_long_hand_written_row_can_still_be_disabled(self):
         # The row-identity fields are not display fields: a hand-written
@@ -2770,7 +2816,8 @@ class TestRoundTwentyArgvAndOutputBounds(unittest.TestCase):
         self.path.write_text(
             'o.bind("SUPER + F13", "%s", "true")\n' % long_desc,
             encoding="utf-8")
-        payload = {"key": "SUPER + F13", "description": long_desc, "action": ""}
+        payload = {"key": "SUPER + F13", "description": long_desc, "action": "",
+                   "expected_stamp": keybinds_manager.compute_file_stamp(str(self.path))}
         code, out = self._call_main(["keybinds_manager.py", "disable"],
                                     json.dumps(payload) + "\n")
         self.assertEqual(code, 0, out)
@@ -3028,14 +3075,14 @@ class TestRoundTwentyArgvAndOutputBounds(unittest.TestCase):
                / "KeybindsPanel.qml").read_text(encoding="utf-8")
         backend = ("Quickshell.env(\"HOME\") + \"/.config/omarchy/plugins/"
                    "meviusisback.keybinds/backend/keybinds_manager.py\"")
-        for verb in ("set", "reset", "enable", "disable"):
+        for verb in ("set", "override", "reset", "enable", "disable"):
             with self.subTest(verb):
                 # The verb is the ONLY argv element: no binding text can follow.
                 self.assertIn(f"{backend}, \"{verb}\"]", qml)
-        # Four binding verbs plus the two launcher-menu verbs now carry a
-        # compare-and-swap stamp on stdin.
-        self.assertEqual(qml.count("stdinEnabled: true"), 6)
-        self.assertEqual(qml.count("onStarted: {"), 6)
+        # Five binding verbs (set plus the dedicated override consent verb)
+        # plus the two launcher-menu verbs carry a compare-and-swap stamp on stdin.
+        self.assertEqual(qml.count("stdinEnabled: true"), 7)
+        self.assertEqual(qml.count("onStarted: {"), 7)
         self.assertEqual(qml.count("JSON.stringify({"), 5)
         # The watchdog must actually be ARMED by every start path, and a stopped
         # write must reload once instead of double-reporting through its collector.
@@ -3122,12 +3169,72 @@ class TestHancoreSnapshotAndConsent(unittest.TestCase):
         self.assertIn("Other app", content)
         self.assertIn('"Mine", "mine"', content)
 
+    def test_final_cas_rejects_a_write_that_arrives_during_compilation(self):
+        # The entry check is seconds old by the time luac and the .bak run. An
+        # external editor saving in that window must win; the stale snapshot is
+        # refused at the final check, immediately before the commit.
+        self._write('o.bind("SUPER + A", "A", "a")\n')
+        stamp = keybinds_manager.compute_file_stamp(self.path)
+        external = ('o.bind("SUPER + A", "A", "a")\n'
+                    'o.bind("SUPER + B", "External", "b")\n')
+
+        def mutate_during_compile(*_args, **_kwargs):
+            with open(self.path, "w", encoding="utf-8") as f:
+                f.write(external)
+
+        with mock.patch.object(keybinds_manager, "_assert_lua_compiles",
+                               side_effect=mutate_during_compile):
+            res = keybinds_manager.set_keybinding(
+                "SUPER + C", "Mine", "mine", expected_stamp=stamp)
+        self.assertFalse(res["success"], res)
+        self.assertTrue(res["stale"], res)
+        self.assertEqual(self._read(), external)
+        self.assertNotIn("Mine", self._read())
+
+    def test_forged_or_non_dict_stamp_is_rejected(self):
+        self._write('o.bind("SUPER + A", "A", "a")\n')
+        before = self._read()
+        for bad in ("forged", 1, [], {"exists": True, "size": "x"}):
+            with self.subTest(stamp=bad):
+                res = keybinds_manager.set_keybinding(
+                    "SUPER + C", "Mine", "mine", expected_stamp=bad)
+                self.assertFalse(res["success"], res)
+                self.assertTrue(res["stale"], res)
+                self.assertEqual(self._read(), before)
+        with self.assertRaises(ValueError):
+            keybinds_manager._payload_stamp({"expected_stamp": "forged"})
+
     def test_model_carries_the_snapshot_stamp(self):
         self._write('o.bind("SUPER + A", "A", "a")\n')
         model = keybinds_manager.build_complete_model()
         self.assertIn("bindings_stamp", model)
         self.assertEqual(model["bindings_stamp"]["sha256"],
                          keybinds_manager.compute_file_stamp(self.path)["sha256"])
+
+    def test_sourced_file_with_bindings_requires_override(self):
+        # bindings.lua alone is not the whole config: a required/sourced file
+        # that registers keys makes conflict detection incomplete. Fail closed.
+        config_dir = os.path.dirname(self.path)
+        extra = os.path.join(config_dir, "extra.lua")
+        with open(extra, "w", encoding="utf-8") as f:
+            f.write('o.bind("SUPER + K", "External", "external-cmd")\n')
+        with open(os.path.join(config_dir, "hyprland.lua"), "w",
+                  encoding="utf-8") as f:
+            f.write('require("hypr.bindings")\nrequire("hypr.extra")\n')
+        self._write("")
+
+        model = keybinds_manager.build_complete_model()
+        self.assertTrue(model["detection_limited"])
+        self.assertIn(os.path.realpath(extra), model["unscanned_binding_sources"])
+
+        res = keybinds_manager.set_keybinding("SUPER + K", "Mine", "mine")
+        self.assertFalse(res["success"], res)
+        self.assertTrue(res["detection_limited"], res)
+        self.assertIn("limited", res["warning"].lower())
+        self.assertEqual(self._read(), "")   # nothing written
+        res2 = keybinds_manager.set_keybinding(
+            "SUPER + K", "Mine", "mine", confirm_override=True)
+        self.assertTrue(res2["success"], res2)
 
     def test_concurrent_writes_are_serialised_by_the_lock(self):
         self._write("")
@@ -3242,19 +3349,23 @@ class TestHancoreSnapshotAndConsent(unittest.TestCase):
         self.assertEqual(res["proposed"]["command"], "mine")
         self.assertEqual(self._read(), before)   # the binding is still there
 
-        # The dialog's explicit confirm (or the CLI force spelling) replaces it.
+        # The dialog's explicit confirm replaces it.
         res2 = keybinds_manager.set_keybinding(
             "SUPER + K", "Mine", "mine", "", "", confirm_override=True)
         self.assertTrue(res2["success"], res2)
         content = self._read()
         self.assertNotIn('"Close"', content)
         self.assertIn('"Mine", "mine"', content)
+        # The success payload records what consent actually removed.
+        self.assertEqual(res2["overridden"][0]["description"], "Close")
 
-    def test_force_is_an_explicit_override_consent(self):
-        self._write('o.bind("SUPER + K", "Close", "a")\n')
-        res = keybinds_manager.set_keybinding(
-            "SUPER + K", "Mine", "mine", "", "", force=True)
-        self.assertTrue(res["success"], res)
+    def test_generic_set_payload_has_no_consent_field(self):
+        set_keys = keybinds_manager.PAYLOAD_KEYS["set"]
+        self.assertNotIn("confirm_override", set_keys)
+        self.assertNotIn("force", set_keys)
+        self.assertNotIn("override_conflicts", set_keys)
+        self.assertIn("override", keybinds_manager.PAYLOAD_KEYS)
+        self.assertEqual(set_keys, keybinds_manager.PAYLOAD_KEYS["override"])
 
     def test_shipped_default_also_needs_consent(self):
         keybinds_manager.parse_default_bindings = lambda: [
@@ -3312,6 +3423,21 @@ class TestHancoreSnapshotAndConsent(unittest.TestCase):
             else:
                 os.environ["XDG_RUNTIME_DIR"] = saved_runtime
 
+    def test_replaced_lock_inode_is_refused(self):
+        lock_path = os.path.join(self._tmp.name, "held.lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            token = keybinds_manager._WriterLock(
+                fd, lock_path, os.fstat(fd))
+            token.verify()  # untouched path: still ours
+            os.unlink(lock_path)
+            with open(lock_path, "w", encoding="utf-8") as f:
+                f.write("other")
+            with self.assertRaises(ValueError):
+                token.verify()
+        finally:
+            os.close(fd)
+
     def test_stamp_is_honest_for_an_oversized_file(self):
         padded = "-- " + ("a" * (keybinds_manager.MAX_FILE_BYTES + 50))
         self._write(padded)
@@ -3333,20 +3459,27 @@ class TestHancoreSnapshotAndConsent(unittest.TestCase):
         root = pathlib.Path(__file__).parent.parent
         dialog = (root / "EditKeybindDialog.qml").read_text(encoding="utf-8")
         panel = (root / "KeybindsPanel.qml").read_text(encoding="utf-8")
-        # A conflict opens a confirmation; the plain save path sends false.
+        # A conflict opens a confirmation; only its onConfirmed handler sends
+        # true. If a future edit made the plain Save send true, the ordering
+        # and count assertions fail.
         self.assertIn("needsOverrideConsent", dialog)
         self.assertIn("overrideConfirmDialog.opened = true", dialog)
-        self.assertIn("root.submitBinding(false)", dialog)
-        self.assertIn("root.submitBinding(true)", dialog)
+        self.assertEqual(dialog.count("root.submitBinding(true)"), 1, dialog)
+        self.assertEqual(dialog.count("root.submitBinding(false)"), 1, dialog)
+        confirm_at = dialog.index("onConfirmed:")
+        self.assertLess(dialog.index("root.submitBinding(false)"), confirm_at)
+        self.assertLess(confirm_at, dialog.index("root.submitBinding(true)"))
         self.assertIn('confirmText: "Override"', dialog)
-        # The panel maps the dialog's boolean to the backend field and only the
-        # save-time conflict dialog upgrades it to true.
-        self.assertIn("confirm_override: overrideConflict === true", panel)
-        self.assertIn("data.confirm_override = true", panel)
+        # The panel's plain save and its save-time conflict resend both use the
+        # dedicated `override` verb, not a flag in the generic set payload.
+        self.assertNotIn("confirm_override", panel)
+        self.assertIn("overrideConflict === true ? overrideProc : setProc", panel)
+        self.assertIn("root.startWorker(overrideProc", panel)
         self.assertIn("overrideConflictDialog.opened = true", panel)
 
 
-def _naive_non_atomic_write(path, content, target_dir, exists):
+def _naive_non_atomic_write(path, content, target_dir, exists, writer_lock=None,
+                            expected_stamp=None, proposed=None):
     """The old direct write, used only by the guard-deletion sweep."""
     with open(path, "w", encoding="utf-8") as f:
         half = len(content) // 2

@@ -145,7 +145,7 @@ Item {
   // worker keeps its own deadline: a 15 s refresh must not shorten a 70 s save
   // that was already in flight.
   function scheduleWatchdog() {
-    var workers = [listProc, setProc, resetProc, enableProc, disableProc,
+    var workers = [listProc, setProc, overrideProc, resetProc, enableProc, disableProc,
                    menuSetupCheckProc, menuSetupWriteProc, menuRemoveProc,
                    refreshMenuProc]
     var soonest = 0
@@ -179,29 +179,30 @@ Item {
       // The snapshot the dialog opened against. The backend compares it under
       // its writer lock and returns "stale" instead of replacing newer bytes.
       expected_stamp: root.modelData.bindings_stamp || null,
-      // Consent is a separate decision made by the dialog AFTER it showed the
-      // conflict; a plain Save must never carry it.
-      confirm_override: overrideConflict === true,
+      // Consent is not a field in a normal save: it is the dedicated
+      // `override` verb, chosen below only when the dialog already showed the
+      // conflict.
       // A row that was switched off stays off after an edit: this used to be the
       // only control on a disabled row, and saving re-enabled the shortcut.
       keep_disabled: !!(editDialog.itemData && editDialog.itemData.status === "disabled")
     }
     root.pendingWritePayload = JSON.stringify(payload)
-    root.startWorker(setProc, 70000, root.pendingWritePayload)
+    // The dedicated verb is the consent decision; the generic `set` verb never
+    // carries an override flag.
+    root.startWorker(overrideConflict === true ? overrideProc : setProc,
+                     70000, root.pendingWritePayload)
   }
 
   // The backend re-checked the chord at save time and found a binding the
-  // dialog's model did not know about: show it and ask again. This is the only
-  // path that upgrades a set payload to confirm_override=true.
+  // dialog's model did not know about: show it and ask again. The resend uses
+  // the dedicated `override` verb, the same structural consent path.
   function resendWithConsent() {
     if (!root.pendingWritePayload) return
-    var data = null
-    try { data = JSON.parse(root.pendingWritePayload) } catch (e) { return }
-    data.confirm_override = true
-    root.startWorker(setProc, 70000, JSON.stringify(data))
+    root.startWorker(overrideProc, 70000, root.pendingWritePayload)
   }
 
   function occupiedMessage(parsed) {
+    if (parsed && parsed.warning) return parsed.warning + "\n\nOverride anyway?"
     var names = []
     var list = (parsed && parsed.existing) || []
     for (var i = 0; i < list.length; i++) {
@@ -210,6 +211,16 @@ Item {
     var key = (parsed && parsed.key) || (editDialog.actionKey || "")
     return "The shortcut " + key + " is already bound to " + names.join(", ")
       + ".\n\nOverride it and remove the existing binding?"
+  }
+
+  function savedMessage(okMessage, parsed) {
+    var overridden = (parsed && parsed.overridden) || []
+    if (overridden.length === 0) return okMessage
+    var names = []
+    for (var i = 0; i < overridden.length; i++) {
+      names.push('"' + root.plainText(overridden[i].description || "") + '"')
+    }
+    return okMessage + " Replaced: " + names.join(", ")
   }
 
   // The backend answers {"success": bool, "error"?: string} for every write and
@@ -251,12 +262,13 @@ Item {
       root.showToast("Not saved: " + (parsed.error || "the backend refused the change"), true)
       return
     }
+    var saved = root.savedMessage(okMessage, parsed)
     if (parsed.reload_success === false) {
       var why = (parsed.reload_errors || "").split("\n")[0]
-      root.showToast(okMessage + (why ? " — but Hyprland rejected the file: " + why
-                                       : " (hyprctl reload reported an error)"), true)
+      root.showToast(saved + (why ? " — but Hyprland rejected the file: " + why
+                                  : " (hyprctl reload reported an error)"), true)
     } else {
-      root.showToast(okMessage)
+      root.showToast(saved)
     }
     root.pendingWritePayload = ""
     root.pendingOccupied = null
@@ -507,6 +519,36 @@ Item {
     }
   }
 
+  // Dedicated consent verb: the dialog calls this only from its override
+  // confirmation (or the panel's save-time conflict dialog). A normal save must
+  // never use it.
+  Process {
+    id: overrideProc
+    command: [Quickshell.env("HOME") + "/.config/omarchy/plugins/meviusisback.keybinds/backend/keybinds_manager.py", "override"]
+    stdinEnabled: true
+    property string pendingPayload: ""
+    property bool watchdogStopped: false
+    property double deadline: 0
+    onStarted: {
+      if (pendingPayload.length === 0) {
+        signal(15)
+        return
+      }
+      write(pendingPayload)
+      pendingPayload = ""
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var wasStopped = watchdogStopped
+        watchdogStopped = false
+        if (wasStopped) return
+        root.loadData()
+        root.handleWriteResult(text, "Keybinding saved & applied to Hyprland!")
+      }
+    }
+  }
+
   Process {
     id: resetProc
     command: [Quickshell.env("HOME") + "/.config/omarchy/plugins/meviusisback.keybinds/backend/keybinds_manager.py", "reset"]
@@ -748,10 +790,10 @@ Item {
     repeat: false
     onTriggered: {
       var now = Date.now()
-      var workers = [listProc, setProc, resetProc, enableProc, disableProc,
+      var workers = [listProc, setProc, overrideProc, resetProc, enableProc, disableProc,
                      menuSetupCheckProc, menuSetupWriteProc, menuRemoveProc,
                      refreshMenuProc]
-      var writers = [setProc, resetProc, enableProc, disableProc]
+      var writers = [setProc, overrideProc, resetProc, enableProc, disableProc]
       var stoppedList = false
       var stoppedWriter = false
       var stoppedOther = false
