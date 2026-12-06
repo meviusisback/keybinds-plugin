@@ -10,10 +10,229 @@ import pathlib
 import io
 import subprocess
 import time
+import contextlib
+import types
+import atexit
+import stat
 from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend")))
 import keybinds_manager
+
+# The writer deliberately refuses paths outside $HOME. Run the whole suite
+# inside a throwaway HOME and point tempfile at a directory inside it, so every
+# fixture satisfies the real containment guard instead of the guard being
+# weakened for tests.
+_REAL_HOME = os.path.expanduser("~")
+_TEST_SANDBOX = tempfile.TemporaryDirectory(prefix="keybinds-tests-")
+os.environ["HOME"] = _TEST_SANDBOX.name
+_TEST_TMP = os.path.join(_TEST_SANDBOX.name, "tmp")
+os.makedirs(_TEST_TMP, exist_ok=True)
+tempfile.tempdir = _TEST_TMP
+atexit.register(_TEST_SANDBOX.cleanup)
+
+
+import pwd
+
+
+def _trusted_test_luac_bases():
+    """Directories whose whole ancestry the production resolver may accept."""
+    bases = []
+    try:
+        bases.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except (KeyError, OSError):
+        pass
+    bases.append(os.environ.get("XDG_RUNTIME_DIR"))
+    bases.append(os.path.join("/run/user", str(os.getuid())))
+    bases.append(os.environ.get("TMPDIR"))
+    bases.append(tempfile.gettempdir())
+    bases.append(_REAL_HOME)
+    bases.append(str(pathlib.Path(__file__).resolve().parent.parent))
+    bases.append(os.getcwd())
+    # Common writable roots on CI/container hosts; each is only used if the
+    # resolver accepts the created directory's ancestry. /usr/local/bin and
+    # /usr/bin matter when the sandbox runs as root with HOME under /tmp.
+    bases.extend(("/workspace", "/github/workspace", "/app", "/builds", "/opt",
+                  "/usr/local/bin", "/usr/bin"))
+    if os.geteuid() == 0:
+        # Root can use a cleaned-up temp dir directly under /, whose ancestors
+        # are all root-owned.
+        bases.append("/")
+    seen = set()
+    for base in bases:
+        if not base or base in seen or not os.path.isdir(base):
+            continue
+        seen.add(base)
+        yield base
+
+
+def _luac_source_candidates():
+    """Every plausible luac donor, trusted or not: copying bytes needs only read."""
+    seen = set()
+    for name in keybinds_manager.LUAC_NAMES:
+        found = shutil.which(name)
+        if found and found not in seen:
+            seen.add(found)
+            yield found
+    for path in ("/usr/bin/luac", "/usr/local/bin/luac", "/bin/luac"):
+        if path not in seen and os.path.isfile(path):
+            seen.add(path)
+            yield path
+
+
+_TRUSTED_TEST_LUAC_SOURCE = ""
+_TRUSTED_TEST_LUAC_PATH = ""
+_TRUSTED_TEST_LUAC_REASON = ""
+_TRUSTED_TEST_LUAC_OVERRIDE = False
+
+
+def _private_temp_copy_is_trusted(target: str, temp_root: str) -> bool:
+    """Verify a copy inside the private temp tree.
+
+    The production resolver rejects any world-writable ancestor, including the
+    sticky system temp root. A 0700 ``mkdtemp`` child is unreachable by other
+    users (and the sticky root forbids renaming/removing it), so for the TEST
+    harness we verify the copy and its private chain directly and allow only the
+    sticky temp root itself as a shared ancestor. Production resolver unchanged.
+    """
+    try:
+        st = os.stat(target)
+        bin_dir = os.path.realpath(os.path.dirname(target))
+        temp_root = os.path.realpath(temp_root)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if st.st_uid != os.geteuid() or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            return False
+        if os.path.commonpath([bin_dir, temp_root]) != temp_root:
+            return False
+        probe = bin_dir
+        while True:
+            pst = os.stat(probe)
+            if not stat.S_ISDIR(pst.st_mode):
+                return False
+            if pst.st_uid not in (0, os.geteuid()):
+                return False
+            if pst.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                if not (probe == temp_root and pst.st_mode & stat.S_ISVTX):
+                    return False
+            if probe == temp_root:
+                return True
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                return False
+            probe = parent
+    except (OSError, ValueError):
+        return False
+
+
+def _install_test_resolver_override():
+    """Let the test process resolve its verified temp copy as luac.
+
+    Only used when the strict resolver cannot accept the system temp root. The
+    copy and its private chain are still verified by the harness; production
+    code keeps the strict resolver.
+    """
+    global _TRUSTED_TEST_LUAC_OVERRIDE
+    original = keybinds_manager._trusted_binary
+    provisioned = _TRUSTED_TEST_LUAC_PATH
+
+    def _test_trusted_binary(name):
+        if name in keybinds_manager.LUAC_NAMES:
+            return provisioned
+        return original(name)
+
+    keybinds_manager._trusted_binary = _test_trusted_binary
+    _TRUSTED_TEST_LUAC_OVERRIDE = True
+
+
+def _install_trusted_test_luac():
+    """Give the suite a compiler the security resolver accepts.
+
+    The compile gate is mandatory now, so write tests need a trusted luac. Some
+    hosts have luac in a directory owned by a third party (the security sandbox's
+    /usr/bin is owned by nobody); the production resolver rightly refuses that
+    as an executable, but copying its bytes needs no trust in the donor at all.
+    Copy it into any writable user-owned directory whose whole ancestry passes
+    the resolver, then verify the COPY's own mode/ownership/ancestry and exec
+    that copy. Returns a reason string when provisioning is impossible.
+    """
+    global _TRUSTED_TEST_LUAC_SOURCE, _TRUSTED_TEST_LUAC_PATH
+    already = keybinds_manager._trusted_binary("luac")
+    if already:
+        _TRUSTED_TEST_LUAC_PATH = already
+        _TRUSTED_TEST_LUAC_SOURCE = already
+        return ""
+    sources = list(_luac_source_candidates())
+    if not sources:
+        return "no luac binary found on PATH or in /usr/bin, /usr/local/bin, /bin"
+    reasons = []
+    for base in _trusted_test_luac_bases():
+        try:
+            bin_dir = tempfile.mkdtemp(prefix="keybinds-test-bin-", dir=base)
+        except OSError as exc:
+            reasons.append("%s: cannot create temp dir (%s)" % (base, exc))
+            continue
+        for real in sources:
+            target = os.path.join(bin_dir, "luac")
+            try:
+                shutil.copyfile(real, target)
+                os.chmod(target, 0o755)
+            except OSError as exc:
+                reasons.append("copy %s -> %s failed (%s)" % (real, base, exc))
+                continue
+            # The SOURCE is deliberately not trust-checked (copying bytes does
+            # not require trusting the donor directory); the COPY is.
+            trusted = keybinds_manager._binary_is_trusted(target)
+            if trusted:
+                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+                atexit.register(lambda: shutil.rmtree(bin_dir, ignore_errors=True))
+                _TRUSTED_TEST_LUAC_SOURCE = real
+                _TRUSTED_TEST_LUAC_PATH = trusted
+                return ""
+            reasons.append("copy from %s in %s is still untrusted" % (real, base))
+        shutil.rmtree(bin_dir, ignore_errors=True)
+
+    # Last resort: the system temp directory. Everything else may be read-only
+    # (the security sandbox allows writes only under /tmp); the copy is still
+    # verified, with only the sticky temp root allowed as a shared ancestor.
+    temp_root = tempfile.gettempdir()
+    try:
+        bin_dir = tempfile.mkdtemp(prefix="keybinds-test-bin-", dir=temp_root)
+    except OSError as exc:
+        reasons.append("%s: cannot create temp dir (%s)" % (temp_root, exc))
+        return "no trusted destination accepted: " + "; ".join(reasons[:8])
+    for real in sources:
+        target = os.path.join(bin_dir, "luac")
+        try:
+            shutil.copyfile(real, target)
+            os.chmod(target, 0o755)
+        except OSError as exc:
+            reasons.append("copy %s -> %s failed (%s)" % (real, temp_root, exc))
+            continue
+        if _private_temp_copy_is_trusted(target, temp_root):
+            os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+            atexit.register(lambda: shutil.rmtree(bin_dir, ignore_errors=True))
+            _TRUSTED_TEST_LUAC_SOURCE = real
+            _TRUSTED_TEST_LUAC_PATH = target
+            _install_test_resolver_override()
+            return ""
+        reasons.append("copy from %s in %s is not private/trusted" % (real, temp_root))
+    shutil.rmtree(bin_dir, ignore_errors=True)
+    return "no trusted destination accepted: " + "; ".join(reasons[:8])
+
+
+_TRUSTED_TEST_LUAC_REASON = _install_trusted_test_luac()
+_TRUSTED_TEST_LUAC = _TRUSTED_TEST_LUAC_PATH
+
+
+def setUpModule():
+    # If the mandatory compile gate cannot be given a trusted compiler on this
+    # host, a zero-test "OK" would hide it. Raise an ordinary error so discovery
+    # reports a real failure and exits non-zero (never a silent green run).
+    if not _TRUSTED_TEST_LUAC:
+        raise RuntimeError(
+            "harness: no trusted luac could be provisioned for the mandatory "
+            "compile gate: " + (_TRUSTED_TEST_LUAC_REASON or "unknown reason"))
 
 
 class TestKeybindsBackend(unittest.TestCase):
@@ -224,7 +443,10 @@ class TestKeybindsBackend(unittest.TestCase):
                 key="SUPER + ALT + F", description="Full screen", command="",
                 action='hl.dsp.window.fullscreen({ mode = "fullscreen" })', old_key="SUPER + F",
                 old_description="Full screen",
-                old_action='hl.dsp.window.fullscreen({ mode = "fullscreen" })')
+                old_action='hl.dsp.window.fullscreen({ mode = "fullscreen" })',
+                # The target chord carries a shipped default: replacing it needs
+                # the user's separate override consent.
+                confirm_override=True)
             # Step 3: move "Full width" SUPER + ALT + F -> SUPER + F (the swap)
             keybinds_manager.set_keybinding(
                 key="SUPER + F", description="Full width", command="",
@@ -851,11 +1073,19 @@ class TestSecurityRegressions(unittest.TestCase):
         finally:
             self._unstub_set_keybinding()
 
-    def test_new_binding_overrides_occupied_chord(self):
+    def test_new_binding_overrides_occupied_chord_only_with_consent(self):
         self._stub_set_keybinding()
         try:
             self._write('o.bind("SUPER + K", "Close", "a")\n')
-            keybinds_manager.set_keybinding("SUPER + K", "Mine", "mine", "", "")
+            res = keybinds_manager.set_keybinding("SUPER + K", "Mine", "mine", "", "")
+            self.assertFalse(res["success"], res)
+            self.assertTrue(res["occupied"], res)
+            self.assertEqual(res["existing"][0]["description"], "Close")
+            self.assertIn('"Close"', self._read())   # the existing binding survived
+
+            res = keybinds_manager.set_keybinding(
+                "SUPER + K", "Mine", "mine", "", "", confirm_override=True)
+            self.assertTrue(res["success"], res)
             content = self._read()
             self.assertNotIn('"Close"', content)
             self.assertIn('o.bind("SUPER + K", "Mine", "mine")', content)
@@ -1178,7 +1408,8 @@ class TestSecurityRegressions(unittest.TestCase):
             keybinds_manager.parse_default_bindings = lambda: [
                 {"key": "SUPER + W", "description": "Close", "action": "o.close()"}]
             self._write('--[[\nlegacy notes\n-- kept\n]]\no.bind("SUPER + W", "Close", "a")\n')
-            keybinds_manager.set_keybinding("SUPER + W", "Close v2", "b")
+            keybinds_manager.set_keybinding("SUPER + W", "Close v2", "b",
+                                            confirm_override=True)
             content = self._read()
             block = content.split("]]")[0]
             self.assertNotIn("hl.unbind", block)
@@ -1296,7 +1527,8 @@ class TestSecurityRegressions(unittest.TestCase):
             keybinds_manager.parse_default_bindings = lambda: [
                 {"key": "SUPER + W", "description": "Close", "action": "o.close()"}]
             self._write('\ufeff-- head\no.bind("SUPER + W", "Close", "a")\n')
-            res = keybinds_manager.set_keybinding("SUPER + W", "Close v2", "b")
+            res = keybinds_manager.set_keybinding("SUPER + W", "Close v2", "b",
+                                                  confirm_override=True)
             self.assertTrue(res["success"], res)
             content = self._read()
             self.assertTrue(content.startswith("\ufeff"), repr(content[:20]))
@@ -1644,6 +1876,26 @@ class TestSecurityRegressions(unittest.TestCase):
         finally:
             self._unstub_set_keybinding()
 
+    def test_an_unavailable_compile_check_refuses_a_plain_write(self):
+        # A check that cannot be performed is not a pass: no trusted luac must
+        # refuse the write, not skip the gate. This keeps the old fail-open
+        # (invalid Lua committed on a host whose /usr/bin is not trusted) closed.
+        self._stub_set_keybinding()
+        orig = keybinds_manager._trusted_binary
+        keybinds_manager._trusted_binary = lambda name: ""
+        try:
+            self._write('o.bind("SUPER + W", "Close", "x")\n')
+            before = self._read()
+            res = keybinds_manager.set_keybinding(
+                "SUPER + Y", "d", "plain-command")
+        finally:
+            keybinds_manager._trusted_binary = orig
+            self._unstub_set_keybinding()
+        self.assertFalse(res["success"], res)
+        self.assertIn("compiler", res["error"])
+        self.assertNotIn("SUPER + Y", self._read())
+        self.assertEqual(self._read(), before)
+
     def test_a_quote_leading_description_is_replaced_not_duplicated(self):
         self._stub_set_keybinding()
         try:
@@ -1766,7 +2018,8 @@ class TestRoundNineRegressions(unittest.TestCase):
         with open(self.path, "w", encoding="utf-8") as f:
             f.write('o.bind("SUPER + Q", "Q", "true")\n')
         os.chmod(self.path, 0o646)
-        res = keybinds_manager.set_keybinding("SUPER + Q", "Q2", "true")
+        res = keybinds_manager.set_keybinding("SUPER + Q", "Q2", "true",
+                                              confirm_override=True)
         self.assertTrue(res["success"], res)
         self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
 
@@ -1884,7 +2137,8 @@ class TestRoundTenRegressions(unittest.TestCase):
     def test_a_rewrite_clears_group_write_permission(self):
         self._write('o.bind("SUPER + Q", "Q", "true")\n')
         os.chmod(self.path, 0o666)
-        res = keybinds_manager.set_keybinding("SUPER + Q", "Q2", "true")
+        res = keybinds_manager.set_keybinding("SUPER + Q", "Q2", "true",
+                                              confirm_override=True)
         self.assertTrue(res["success"], res)
         mode = os.stat(self.path).st_mode & 0o777
         self.assertFalse(mode & 0o022, oct(mode))
@@ -2123,7 +2377,8 @@ class TestRoundThirteenRegressions(TestRoundTwelveRegressions):
         # back beside the user's binding and one keypress ran both actions.
         self._write("")
         key = "SUPER + RETURN"  # a shipped default, so the save shadows it
-        keybinds_manager.set_keybinding(key, "Terminal Override", "my-term")
+        keybinds_manager.set_keybinding(key, "Terminal Override", "my-term",
+                                        confirm_override=True)
         self.assertEqual(self._read().count('hl.unbind("' + key + '")'), 1, self._read())
         keybinds_manager.disable_keybinding(key, "Terminal Override", "my-term")
         self.assertEqual(self._read().count('hl.unbind("' + key + '")'), 2, self._read())
@@ -2135,7 +2390,8 @@ class TestRoundThirteenRegressions(TestRoundTwelveRegressions):
     def test_a_disabled_override_keeps_reset_and_offers_no_dead_enable(self):
         self._write("")
         key = "SUPER + SHIFT + B"
-        keybinds_manager.set_keybinding(key, "Browser Override", "my-browser")
+        keybinds_manager.set_keybinding(key, "Browser Override", "my-browser",
+                                        confirm_override=True)
         keybinds_manager.disable_keybinding(key, "Browser Override", "my-browser")
         # The row that carries the override: the shipped default on the same chord is
         # shadowed by it, and offers neither Reset nor Enable (both would be lies).
@@ -2168,15 +2424,11 @@ class TestRoundThirteenRegressions(TestRoundTwelveRegressions):
         self.assertIn("Other thing", descriptions)
 
     def test_an_existing_function_row_does_not_block_an_unrelated_save(self):
-        # The no-luac refusal compared the WHOLE rendered file, so one hand-written
-        # function row blocked every later edit and blamed the row being saved.
+        # With a trusted compiler, a valid hand-written function row must not
+        # block every later edit. (Without a compiler, every write is now
+        # refused, which is a separate test.)
         self._write('o.bind("SUPER + F6", "Existing", function() return 1 end)\n')
-        orig = keybinds_manager._trusted_binary
-        keybinds_manager._trusted_binary = lambda name: ""
-        try:
-            res = keybinds_manager.set_keybinding("SUPER + F7", "Unrelated", "plain-cmd")
-        finally:
-            keybinds_manager._trusted_binary = orig
+        res = keybinds_manager.set_keybinding("SUPER + F7", "Unrelated", "plain-cmd")
         self.assertTrue(res["success"], res)
         self.assertIn("plain-cmd", self._read())
 
@@ -2255,7 +2507,8 @@ class TestRoundFifteenEnableAndBinaries(TestRoundTwelveRegressions):
         # "trailing" must mean "after the last bind ON THIS CHORD": comparing with
         # the last bind in the file made the button dead after any other save.
         self._write("")
-        keybinds_manager.set_keybinding("SUPER + RETURN", "Term Override", "my-term")
+        keybinds_manager.set_keybinding("SUPER + RETURN", "Term Override", "my-term",
+                                        confirm_override=True)
         keybinds_manager.disable_keybinding("SUPER + RETURN", "Term Override", "my-term")
         keybinds_manager.set_keybinding("SUPER + F8", "Other", "other-cmd")
         res = keybinds_manager.enable_keybinding("SUPER + RETURN")
@@ -2357,7 +2610,8 @@ class TestRoundSixteenAgreement(TestRoundTwelveRegressions):
         self._write("")
         keybinds_manager.set_keybinding("ALT + TAB", "Reveal active window on top (mine)",
                                         "my-activate",
-                                        old_action="hl.dsp.window.bring_to_top()")
+                                        old_action="hl.dsp.window.bring_to_top()",
+                                        confirm_override=True)
         res = keybinds_manager.reset_keybinding(
             "ALT + TAB", "ALT + TAB", "Focus on next window", "hl.dsp.window.cycle_next()")
         self.assertFalse(res["success"], res)
@@ -2416,7 +2670,8 @@ class TestRoundSeventeenUnreadableFiles(TestRoundTwelveRegressions):
 
     def test_a_keep_disabled_edit_refuses_before_writing(self):
         self._write("")
-        keybinds_manager.set_keybinding("SUPER + ALT + F", "My fullscreen", "", "my-fullscreen-cmd")
+        keybinds_manager.set_keybinding("SUPER + ALT + F", "My fullscreen", "",
+                                        "my-fullscreen-cmd", confirm_override=True)
         before = self._read()
         res = keybinds_manager.set_keybinding(
             "SUPER + ALT + F", "Full width", "", "hl.dsp.window.fullscreen()",
@@ -2706,7 +2961,8 @@ class TestRoundTwentyArgvAndOutputBounds(unittest.TestCase):
 
     def test_set_reads_the_payload_from_stdin(self):
         payload = {"key": "SUPER + F13", "description": "Secret",
-                   "command": "run --token=stdin-only"}
+                   "command": "run --token=stdin-only",
+                   "expected_stamp": keybinds_manager.compute_file_stamp(str(self.path))}
         code, out = self._call_main(["keybinds_manager.py", "set"],
                                     json.dumps(payload) + "\n")
         self.assertEqual(code, 0, out)
@@ -2737,10 +2993,42 @@ class TestRoundTwentyArgvAndOutputBounds(unittest.TestCase):
                 ("disable", {"key": "SUPER + F13", "description": "d"}),
                 ("enable", {"key": "SUPER + F13"})):
             with self.subTest(verb):
+                payload["expected_stamp"] = keybinds_manager.compute_file_stamp(str(self.path))
                 code, out = self._call_main(
                     ["keybinds_manager.py", verb], json.dumps(payload) + "\n")
                 self.assertEqual(code, 0, out)
                 self.assertIn("success", json.loads(out))
+
+    def test_write_verbs_refuse_a_payload_without_a_stamp(self):
+        for verb, payload in (
+                ("set", {"key": "SUPER + F13", "command": "true"}),
+                ("reset", {"key": "SUPER + F13"}),
+                ("disable", {"key": "SUPER + F13"}),
+                ("enable", {"key": "SUPER + F13"})):
+            with self.subTest(verb):
+                code, out = self._call_main(
+                    ["keybinds_manager.py", verb], json.dumps(payload) + "\n")
+                self.assertEqual(code, 1, out)
+                self.assertFalse(json.loads(out)["success"], out)
+                self.assertIn("expected_stamp is required",
+                              json.loads(out)["error"])
+
+    def test_override_is_a_dedicated_cli_verb(self):
+        self.path.write_text('o.bind("SUPER + F13", "Close", "a")\n',
+                             encoding="utf-8")
+        payload = {"key": "SUPER + F13", "description": "Mine", "command": "mine",
+                   "expected_stamp": keybinds_manager.compute_file_stamp(
+                       str(self.path))}
+        code, out = self._call_main(["keybinds_manager.py", "set"],
+                                    json.dumps(payload) + "\n")
+        self.assertEqual(code, 1, out)
+        self.assertTrue(json.loads(out)["occupied"], out)
+        self.assertIn("Close", self.path.read_text())
+        code, out = self._call_main(["keybinds_manager.py", "override"],
+                                    json.dumps(payload) + "\n")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(json.loads(out)["success"], out)
+        self.assertNotIn('"Close"', self.path.read_text())
 
     def test_a_long_hand_written_row_can_still_be_disabled(self):
         # The row-identity fields are not display fields: a hand-written
@@ -2749,7 +3037,8 @@ class TestRoundTwentyArgvAndOutputBounds(unittest.TestCase):
         self.path.write_text(
             'o.bind("SUPER + F13", "%s", "true")\n' % long_desc,
             encoding="utf-8")
-        payload = {"key": "SUPER + F13", "description": long_desc, "action": ""}
+        payload = {"key": "SUPER + F13", "description": long_desc, "action": "",
+                   "expected_stamp": keybinds_manager.compute_file_stamp(str(self.path))}
         code, out = self._call_main(["keybinds_manager.py", "disable"],
                                     json.dumps(payload) + "\n")
         self.assertEqual(code, 0, out)
@@ -3007,13 +3296,15 @@ class TestRoundTwentyArgvAndOutputBounds(unittest.TestCase):
                / "KeybindsPanel.qml").read_text(encoding="utf-8")
         backend = ("Quickshell.env(\"HOME\") + \"/.config/omarchy/plugins/"
                    "meviusisback.keybinds/backend/keybinds_manager.py\"")
-        for verb in ("set", "reset", "enable", "disable"):
+        for verb in ("set", "override", "reset", "enable", "disable"):
             with self.subTest(verb):
                 # The verb is the ONLY argv element: no binding text can follow.
                 self.assertIn(f"{backend}, \"{verb}\"]", qml)
-        self.assertEqual(qml.count("stdinEnabled: true"), 4)
-        self.assertEqual(qml.count("onStarted: {"), 4)
-        self.assertEqual(qml.count("JSON.stringify({"), 4)
+        # Five binding verbs (set plus the dedicated override consent verb)
+        # plus the two launcher-menu verbs carry a compare-and-swap stamp on stdin.
+        self.assertEqual(qml.count("stdinEnabled: true"), 7)
+        self.assertEqual(qml.count("onStarted: {"), 7)
+        self.assertEqual(qml.count("JSON.stringify({"), 5)
         # The watchdog must actually be ARMED by every start path, and a stopped
         # write must reload once instead of double-reporting through its collector.
         self.assertIn("root.scheduleWatchdog()", qml)
@@ -3024,6 +3315,457 @@ class TestRoundTwentyArgvAndOutputBounds(unittest.TestCase):
         self.assertIn("repeat: false", qml)
         self.assertIn("writers.indexOf(w)", qml)
         self.assertIn("watchdogStopped = true", qml)
+
+
+class TestHancoreSnapshotAndConsent(unittest.TestCase):
+    """Marketplace HANCORE findings (#16526): stale writes and implicit
+    shortcut overrides. These are the named tests the guard-deletion sweep runs."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._saved_home = os.environ.get("HOME")
+        os.environ["HOME"] = self._tmp.name
+        os.makedirs(os.path.join(self._tmp.name, ".config", "hypr"), exist_ok=True)
+        self.path = os.path.join(self._tmp.name, ".config", "hypr", "bindings.lua")
+        self._saved_path = keybinds_manager.USER_BINDINGS_PATH
+        self._saved_defaults = keybinds_manager.parse_default_bindings
+        self._saved_reload = keybinds_manager.reload_hyprland
+        self._saved_menu = keybinds_manager.MENU_CONFIG_PATH
+        keybinds_manager.USER_BINDINGS_PATH = self.path
+        keybinds_manager.parse_default_bindings = lambda: []
+        keybinds_manager.reload_hyprland = lambda: {
+            "success": True, "reload_output": "", "config_errors": ""}
+
+    def tearDown(self):
+        keybinds_manager.USER_BINDINGS_PATH = self._saved_path
+        keybinds_manager.parse_default_bindings = self._saved_defaults
+        keybinds_manager.reload_hyprland = self._saved_reload
+        keybinds_manager.MENU_CONFIG_PATH = self._saved_menu
+        if self._saved_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._saved_home
+        self._tmp.cleanup()
+
+    def _write(self, content):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    def _read(self):
+        with open(self.path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    def _read_bytes(self):
+        with open(self.path, "rb") as f:
+            return f.read()
+
+    # -- (a) compare-and-swap ----------------------------------------------
+
+    def test_external_change_after_load_is_rejected_as_stale(self):
+        self._write('o.bind("SUPER + A", "A", "a")\n')
+        stamp = keybinds_manager.compute_file_stamp(self.path)
+        # Another application writes a newer snapshot after the editor loaded.
+        self._write('o.bind("SUPER + A", "A", "a")\n'
+                    'o.bind("SUPER + B", "Other app", "b")\n')
+        before = self._read_bytes()
+
+        res = keybinds_manager.set_keybinding(
+            "SUPER + C", "Mine", "mine", expected_stamp=stamp)
+        self.assertFalse(res["success"], res)
+        self.assertTrue(res["stale"], res)
+        # The proposed edit is preserved in the answer, and the file was not
+        # touched (including the external writer's newer row).
+        self.assertEqual(res["proposed"]["command"], "mine")
+        self.assertEqual(res["proposed"]["key"], "SUPER + C")
+        self.assertEqual(self._read_bytes(), before)
+        self.assertIn("Other app", self._read())
+
+        # A retry with the fresh stamp succeeds and keeps the external row.
+        fresh = keybinds_manager.compute_file_stamp(self.path)
+        self.assertEqual(fresh["sha256"], res["stamp"]["sha256"])
+        res2 = keybinds_manager.set_keybinding(
+            "SUPER + C", "Mine", "mine", expected_stamp=fresh)
+        self.assertTrue(res2["success"], res2)
+        content = self._read()
+        self.assertIn("Other app", content)
+        self.assertIn('"Mine", "mine"', content)
+
+    def test_final_cas_rejects_a_write_that_arrives_during_compilation(self):
+        # The entry check is seconds old by the time luac and the .bak run. An
+        # external editor saving in that window must win; the stale snapshot is
+        # refused at the final check, immediately before the commit.
+        self._write('o.bind("SUPER + A", "A", "a")\n')
+        stamp = keybinds_manager.compute_file_stamp(self.path)
+        external = ('o.bind("SUPER + A", "A", "a")\n'
+                    'o.bind("SUPER + B", "External", "b")\n')
+
+        def mutate_during_compile(*_args, **_kwargs):
+            with open(self.path, "w", encoding="utf-8") as f:
+                f.write(external)
+
+        with mock.patch.object(keybinds_manager, "_assert_lua_compiles",
+                               side_effect=mutate_during_compile):
+            res = keybinds_manager.set_keybinding(
+                "SUPER + C", "Mine", "mine", expected_stamp=stamp)
+        self.assertFalse(res["success"], res)
+        self.assertTrue(res["stale"], res)
+        self.assertEqual(self._read(), external)
+        self.assertNotIn("Mine", self._read())
+
+    def test_forged_or_non_dict_stamp_is_rejected(self):
+        self._write('o.bind("SUPER + A", "A", "a")\n')
+        before = self._read()
+        for bad in ("forged", 1, [], {"exists": True, "size": "x"}):
+            with self.subTest(stamp=bad):
+                res = keybinds_manager.set_keybinding(
+                    "SUPER + C", "Mine", "mine", expected_stamp=bad)
+                self.assertFalse(res["success"], res)
+                self.assertTrue(res["stale"], res)
+                self.assertEqual(self._read(), before)
+        with self.assertRaises(ValueError):
+            keybinds_manager._payload_stamp({"expected_stamp": "forged"})
+
+    def test_model_carries_the_snapshot_stamp(self):
+        self._write('o.bind("SUPER + A", "A", "a")\n')
+        model = keybinds_manager.build_complete_model()
+        self.assertIn("bindings_stamp", model)
+        self.assertEqual(model["bindings_stamp"]["sha256"],
+                         keybinds_manager.compute_file_stamp(self.path)["sha256"])
+
+    def test_sourced_file_with_bindings_requires_override(self):
+        # bindings.lua alone is not the whole config: a required/sourced file
+        # that registers keys makes conflict detection incomplete. Fail closed.
+        config_dir = os.path.dirname(self.path)
+        extra = os.path.join(config_dir, "extra.lua")
+        with open(extra, "w", encoding="utf-8") as f:
+            f.write('o.bind("SUPER + K", "External", "external-cmd")\n')
+        with open(os.path.join(config_dir, "hyprland.lua"), "w",
+                  encoding="utf-8") as f:
+            f.write('require("hypr.bindings")\nrequire("hypr.extra")\n')
+        self._write("")
+
+        model = keybinds_manager.build_complete_model()
+        self.assertTrue(model["detection_limited"])
+        self.assertIn(os.path.realpath(extra), model["unscanned_binding_sources"])
+
+        res = keybinds_manager.set_keybinding("SUPER + K", "Mine", "mine")
+        self.assertFalse(res["success"], res)
+        self.assertTrue(res["detection_limited"], res)
+        self.assertIn("limited", res["warning"].lower())
+        self.assertEqual(self._read(), "")   # nothing written
+        res2 = keybinds_manager.set_keybinding(
+            "SUPER + K", "Mine", "mine", confirm_override=True)
+        self.assertTrue(res2["success"], res2)
+
+    def test_concurrent_writes_are_serialised_by_the_lock(self):
+        self._write("")
+        writers = 8
+        barrier = threading.Barrier(writers)
+        failures = []
+
+        def add(i):
+            try:
+                barrier.wait(timeout=10)
+                keybinds_manager.write_user_bindings(
+                    lines_to_add=[{
+                        "key": f"SUPER + F{i}",
+                        "description": f"Mine {i}",
+                        "command": f"cmd-{i}",
+                    }],
+                    unbinds_to_add=[f"SUPER + F{i}"])
+            except BaseException as exc:  # noqa: BLE001 — surfaced below
+                failures.append(exc)
+
+        # Widen the read->write window: without the lock every thread reads the
+        # same snapshot and the last commit wins (a lost update).
+        with mock.patch.object(keybinds_manager, "_assert_lua_compiles",
+                               side_effect=lambda *a, **k: time.sleep(0.02)):
+            threads = [threading.Thread(target=add, args=(i,))
+                       for i in range(writers)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(20)
+
+        self.assertEqual(failures, [])
+        text = self._read()
+        for i in range(writers):
+            self.assertIn(f'cmd-{i}', text, f"lost concurrent write {i}:\n{text}")
+
+    def test_atomic_write_never_exposes_a_partial_file(self):
+        old = 'o.bind("SUPER + A", "A", "a")\n'
+        self._write(old)
+        real_replace = os.replace
+
+        def slow_replace(src, dst):
+            if os.path.abspath(os.fspath(dst)) == os.path.abspath(self.path):
+                time.sleep(0.25)
+            return real_replace(src, dst)
+
+        new_binding = "x" * 400  # long enough that a partial write is obvious
+        with mock.patch.object(keybinds_manager.os, "replace",
+                               side_effect=slow_replace):
+            t = threading.Thread(target=lambda: keybinds_manager.write_user_bindings(
+                lines_to_add=[{"key": "SUPER + Z", "description": "Mine",
+                               "command": new_binding}],
+                unbinds_to_add=["SUPER + Z"]))
+            t.start()
+            samples = []
+            deadline = time.time() + 0.15
+            while time.time() < deadline and t.is_alive():
+                samples.append(self._read_bytes())
+                time.sleep(0.004)
+            t.join(10)
+            self.assertFalse(t.is_alive(), "writer did not finish")
+
+        final = self._read_bytes()
+        self.assertIn(b"Mine", final)          # the save really landed
+        self.assertNotEqual(final, old.encode("utf-8"))
+        self.assertTrue(samples)
+        allowed = {old.encode("utf-8"), final}
+        bad = [s for s in samples if s not in allowed]
+        self.assertEqual(bad, [], "a reader saw a partially written bindings.lua")
+
+    def test_menu_install_rejects_a_stale_stamp(self):
+        menu_dir = os.path.join(self._tmp.name, ".config", "omarchy", "extensions")
+        os.makedirs(menu_dir, exist_ok=True)
+        menu_path = os.path.join(menu_dir, "omarchy-menu.jsonc")
+        keybinds_manager.MENU_CONFIG_PATH = menu_path
+        with open(menu_path, "w", encoding="utf-8") as f:
+            f.write('{"other.site": {"label": "Site"}}\n')
+
+        checked = keybinds_manager.check_menu_entry()
+        self.assertTrue(checked["success"], checked)
+        stamp = checked["stamp"]
+
+        # Another application edits the launcher menu after the panel read it.
+        with open(menu_path, "w", encoding="utf-8") as f:
+            f.write('{"other.site": {"label": "Changed elsewhere"}}\n')
+        with open(menu_path, "rb") as f:
+            before = f.read()
+
+        res = keybinds_manager.install_menu_entry(expected_stamp=stamp)
+        self.assertFalse(res["success"], res)
+        self.assertTrue(res["stale"], res)
+        self.assertEqual(res["proposed"]["action"], "install")
+        with open(menu_path, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+        fresh = keybinds_manager.check_menu_entry()["stamp"]
+        res2 = keybinds_manager.install_menu_entry(expected_stamp=fresh)
+        self.assertTrue(res2["success"], res2)
+        with open(menu_path, "r", encoding="utf-8") as f:
+            self.assertIn(keybinds_manager.MENU_ENTRY_KEY, f.read())
+
+    # -- (b) explicit override consent -------------------------------------
+
+    def test_occupied_shortcut_needs_explicit_consent(self):
+        self._write('o.bind("SUPER + K", "Close", "a")\n')
+        before = self._read()
+
+        res = keybinds_manager.set_keybinding("SUPER + K", "Mine", "mine", "", "")
+        self.assertFalse(res["success"], res)
+        self.assertTrue(res["occupied"], res)
+        self.assertEqual(res["existing"][0]["description"], "Close")
+        self.assertEqual(res["proposed"]["command"], "mine")
+        self.assertEqual(self._read(), before)   # the binding is still there
+
+        # The dialog's explicit confirm replaces it.
+        res2 = keybinds_manager.set_keybinding(
+            "SUPER + K", "Mine", "mine", "", "", confirm_override=True)
+        self.assertTrue(res2["success"], res2)
+        content = self._read()
+        self.assertNotIn('"Close"', content)
+        self.assertIn('"Mine", "mine"', content)
+        # The success payload records what consent actually removed.
+        self.assertEqual(res2["overridden"][0]["description"], "Close")
+
+    def test_generic_set_payload_has_no_consent_field(self):
+        set_keys = keybinds_manager.PAYLOAD_KEYS["set"]
+        self.assertNotIn("confirm_override", set_keys)
+        self.assertNotIn("force", set_keys)
+        self.assertNotIn("override_conflicts", set_keys)
+        self.assertIn("override", keybinds_manager.PAYLOAD_KEYS)
+        self.assertEqual(set_keys, keybinds_manager.PAYLOAD_KEYS["override"])
+
+    def test_shipped_default_also_needs_consent(self):
+        keybinds_manager.parse_default_bindings = lambda: [
+            {"key": "SUPER + K", "description": "Shipped", "action": "o.shipped()"}]
+        self._write("")
+        res = keybinds_manager.set_keybinding("SUPER + K", "Mine", "mine")
+        self.assertFalse(res["success"], res)
+        self.assertTrue(res["occupied"], res)
+        self.assertEqual(res["existing"][0]["source"], "default")
+        self.assertEqual(self._read(), "")
+        res2 = keybinds_manager.set_keybinding(
+            "SUPER + K", "Mine", "mine", confirm_override=True)
+        self.assertTrue(res2["success"], res2)
+
+    def test_writer_lock_never_lands_in_the_dotfiles_tree(self):
+        # A dotfile-managed bindings.lua (config link -> dotfiles repo) must not
+        # gain a permanent, git-visible lock sidecar from a save.
+        runtime = os.path.join(self._tmp.name, "runtime")
+        os.makedirs(runtime, exist_ok=True)
+        dot_dir = os.path.join(self._tmp.name, "dotfiles", "hypr")
+        os.makedirs(dot_dir, exist_ok=True)
+        target = os.path.join(dot_dir, "bindings.lua")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("-- tracked in dotfiles\n")
+        link_dir = os.path.join(self._tmp.name, ".config", "hypr")
+        os.makedirs(link_dir, exist_ok=True)
+        link = os.path.join(link_dir, "bindings.lua")
+        if os.path.lexists(link):
+            os.remove(link)
+        os.symlink(target, link)
+
+        saved_path = keybinds_manager.USER_BINDINGS_PATH
+        saved_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        keybinds_manager.USER_BINDINGS_PATH = link
+        os.environ["XDG_RUNTIME_DIR"] = runtime
+        try:
+            res = keybinds_manager.write_user_bindings(
+                lines_to_add=[{"key": "SUPER + Z", "description": "Z",
+                               "command": "z"}],
+                unbinds_to_add=["SUPER + Z"])
+            self.assertFalse(isinstance(res, dict) and res.get("stale"), res)
+            with open(target, encoding="utf-8") as f:
+                self.assertIn("z", f.read())
+            # Neither the dotfiles target's directory nor the config link's
+            # directory may contain the lock sidecar.
+            self.assertEqual([n for n in os.listdir(dot_dir) if "lock" in n], [])
+            self.assertEqual([n for n in os.listdir(link_dir) if "lock" in n], [])
+            lock_dir = os.path.join(runtime, "meviusisback.keybinds")
+            self.assertTrue(os.path.isdir(lock_dir), lock_dir)
+            self.assertEqual(len(os.listdir(lock_dir)), 1, os.listdir(lock_dir))
+        finally:
+            keybinds_manager.USER_BINDINGS_PATH = saved_path
+            if saved_runtime is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = saved_runtime
+
+    def test_replaced_lock_inode_is_refused(self):
+        lock_path = os.path.join(self._tmp.name, "held.lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            token = keybinds_manager._WriterLock(
+                fd, lock_path, os.fstat(fd))
+            token.verify()  # untouched path: still ours
+            os.unlink(lock_path)
+            with open(lock_path, "w", encoding="utf-8") as f:
+                f.write("other")
+            with self.assertRaises(ValueError):
+                token.verify()
+        finally:
+            os.close(fd)
+
+    def test_stamp_is_honest_for_an_oversized_file(self):
+        padded = "-- " + ("a" * (keybinds_manager.MAX_FILE_BYTES + 50))
+        self._write(padded)
+        stamp = keybinds_manager.compute_file_stamp(self.path)
+        self.assertTrue(stamp["truncated"], stamp)
+        self.assertEqual(stamp["size"], os.path.getsize(self.path))
+        # A normal file is not flagged as truncated.
+        self._write("-- small\n")
+        self.assertFalse(keybinds_manager.compute_file_stamp(self.path)["truncated"])
+
+    def test_legacy_override_conflicts_flag_is_gone(self):
+        # The finding named this flag; it must not be possible to re-open the
+        # implicit override by passing it again.
+        import inspect
+        params = inspect.signature(keybinds_manager.set_keybinding).parameters
+        self.assertNotIn("override_conflicts", params)
+
+    def test_dialog_sends_consent_only_after_confirmation(self):
+        root = pathlib.Path(__file__).parent.parent
+        dialog = (root / "EditKeybindDialog.qml").read_text(encoding="utf-8")
+        panel = (root / "KeybindsPanel.qml").read_text(encoding="utf-8")
+        # A conflict opens a confirmation; only its onConfirmed handler sends
+        # true. If a future edit made the plain Save send true, the ordering
+        # and count assertions fail.
+        self.assertIn("needsOverrideConsent", dialog)
+        self.assertIn("overrideConfirmDialog.opened = true", dialog)
+        self.assertEqual(dialog.count("root.submitBinding(true)"), 1, dialog)
+        self.assertEqual(dialog.count("root.submitBinding(false)"), 1, dialog)
+        confirm_at = dialog.index("onConfirmed:")
+        self.assertLess(dialog.index("root.submitBinding(false)"), confirm_at)
+        self.assertLess(confirm_at, dialog.index("root.submitBinding(true)"))
+        self.assertIn('confirmText: "Override"', dialog)
+        # The panel's plain save and its save-time conflict resend both use the
+        # dedicated `override` verb, not a flag in the generic set payload.
+        self.assertNotIn("confirm_override", panel)
+        self.assertIn("overrideConflict === true ? overrideProc : setProc", panel)
+        self.assertIn("root.startWorker(overrideProc", panel)
+        self.assertIn("overrideConflictDialog.opened = true", panel)
+
+
+def _naive_non_atomic_write(path, content, target_dir, exists, writer_lock=None,
+                            expected_stamp=None, proposed=None):
+    """The old direct write, used only by the guard-deletion sweep."""
+    with open(path, "w", encoding="utf-8") as f:
+        half = len(content) // 2
+        f.write(content[:half])
+        f.flush()
+        time.sleep(0.25)
+        f.write(content[half:])
+
+
+def _noop_lock(path):
+    return contextlib.nullcontext()
+
+
+class TestHancoreGuardDeletionSweep(unittest.TestCase):
+    """Delete each guard, run the exact test that names it, and assert it fails.
+
+    The control run proves the test passes with the guard present; the patched
+    run must fail, otherwise the guard is not actually covered.
+    """
+
+    def _run_named(self, name):
+        result = unittest.TestResult()
+        unittest.TestSuite([TestHancoreSnapshotAndConsent(name)]).run(result)
+        return result
+
+    def _assert_guard_is_required(self, name, patcher):
+        control = self._run_named(name)
+        if control.skipped:
+            # A harness condition (no trusted compiler, etc.) is not evidence
+            # that the guard works; skip the sweep loudly instead of passing.
+            self.skipTest("harness skipped %s: %s"
+                          % (name, control.skipped[0][1]))
+        self.assertEqual([], control.failures + control.errors,
+                         f"{name} should pass with its guard in place")
+        with patcher:
+            broken = self._run_named(name)
+        if broken.skipped and not (broken.failures or broken.errors):
+            self.skipTest("harness skipped the guard-removal run of %s: %s"
+                          % (name, broken.skipped[0][1]))
+        self.assertTrue(broken.failures or broken.errors,
+                        f"deleting the guard did not make {name} fail")
+
+    def test_stale_check_guard_is_covered(self):
+        self._assert_guard_is_required(
+            "test_external_change_after_load_is_rejected_as_stale",
+            mock.patch.object(keybinds_manager, "_stamp_matches",
+                              return_value=True))
+
+    def test_writer_lock_guard_is_covered(self):
+        self._assert_guard_is_required(
+            "test_concurrent_writes_are_serialised_by_the_lock",
+            mock.patch.object(keybinds_manager, "_exclusive_file_lock",
+                              new=_noop_lock))
+
+    def test_atomic_write_guard_is_covered(self):
+        self._assert_guard_is_required(
+            "test_atomic_write_never_exposes_a_partial_file",
+            mock.patch.object(keybinds_manager, "_atomic_write_bindings_file",
+                              new=_naive_non_atomic_write))
+
+    def test_override_consent_guard_is_covered(self):
+        self._assert_guard_is_required(
+            "test_occupied_shortcut_needs_explicit_consent",
+            mock.patch.object(keybinds_manager, "_override_consent",
+                              return_value=True))
 
 
 if __name__ == "__main__":

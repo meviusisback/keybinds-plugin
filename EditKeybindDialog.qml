@@ -40,6 +40,10 @@ Item {
   // Builder state & selection tracking
   property string selectedActionId: ""
   property string inlineError: ""
+  // Set only by the explicit override confirmation below. The save action alone
+  // is not consent: the backend re-checks the chord and refuses to remove an
+  // existing binding without this separate decision.
+  property bool overrideConsent: false
   property bool runInTerminal: false
   property string appSearchQuery: ""
   property string windowNavMode: "focus" // "focus" | "swap"
@@ -140,6 +144,7 @@ Item {
 
   function openCreate(presetItem) {
     root.inlineError = ""
+    root.overrideConsent = false
     root.isEditing = false
     root.itemData = presetItem || null
     root.oldKey = ""
@@ -205,6 +210,7 @@ Item {
 
   function openEdit(bindingItem) {
     root.inlineError = ""
+    root.overrideConsent = false
     root.isEditing = true
     root.itemData = bindingItem || null
     root.actionTitle = (bindingItem && bindingItem.description) || ""
@@ -238,6 +244,45 @@ Item {
 
     keyRecorder.value = root.actionKey
     root.opened = true
+  }
+
+  function normalizeChord(chord) {
+    return keyRecorder.normalizeKey(chord || "")
+  }
+
+  // Editing a row on the chord it already lives on is not an override: the
+  // backend replaces that one statement and keeps any sibling binding. A chord
+  // change onto an occupied key, or a new binding there, is.
+  readonly property bool editingSameChord: root.isEditing
+    && root.normalizeChord(root.actionKey) === root.normalizeChord(root.oldKey)
+  readonly property bool needsOverrideConsent: keyRecorder.hasConflict
+    && !root.editingSameChord
+
+  function conflictDescription() {
+    var names = []
+    var list = keyRecorder.activeConflict || []
+    for (var i = 0; i < list.length; i++) {
+      names.push('"' + list[i].description + '"')
+    }
+    return names.join(", ")
+  }
+
+  function submitBinding(consent) {
+    root.inlineError = ""
+    root.saved(
+      root.actionKey,
+      root.actionTitle,
+      root.actionCommand,
+      root.actionDispatcher || "",
+      root.oldKey,
+      consent === true,
+      root.oldTitle,
+      root.oldCommand,
+      root.oldDispatcher
+    )
+    // The panel closes this dialog once the backend confirms the write; a
+    // refusal keeps the fields so nothing typed is lost.
+    keyRecorder.stopRecording()
   }
 
   function selectApp(app) {
@@ -1655,24 +1700,40 @@ Item {
                 return
               }
               root.inlineError = ""
-              root.saved(
-                root.actionKey,
-                root.actionTitle,
-                root.actionCommand,
-                root.actionDispatcher || "",
-                root.oldKey,
-                true,
-                root.oldTitle,
-                root.oldCommand,
-                root.oldDispatcher
-              )
-              // The panel closes this dialog once the backend confirms the
-              // write; a refusal keeps the fields so nothing typed is lost.
-              keyRecorder.stopRecording()
+              // A collision is shown first; only its confirm button sends
+              // consent. Every other save sends no consent at all, so the
+              // backend's own re-check stays authoritative.
+              if (root.needsOverrideConsent) {
+                overrideConfirmDialog.opened = true
+                return
+              }
+              root.submitBinding(false)
             }
           }
         }
       }
+    }
+  }
+
+  // Explicit override consent. The save button opens this only after the live
+  // collision banner has been shown; the backend receives `true` from the
+  // confirm button alone.
+  ConfirmDialog {
+    id: overrideConfirmDialog
+    anchors.fill: parent
+    z: 10
+    message: "The shortcut " + root.actionKey + " is already bound to "
+             + root.conflictDescription() + ".\n\nOverride it and remove the existing binding?"
+    confirmText: "Override"
+    cancelText: "Keep editing"
+    onConfirmed: {
+      overrideConfirmDialog.opened = false
+      root.overrideConsent = true
+      root.submitBinding(true)
+    }
+    onCanceled: {
+      overrideConfirmDialog.opened = false
+      root.overrideConsent = false
     }
   }
 }

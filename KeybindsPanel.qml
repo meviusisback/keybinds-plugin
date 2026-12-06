@@ -40,6 +40,15 @@ Item {
   property bool toastVisible: false
   property bool toastIsError: false
 
+  // Snapshot stamps: the backend refuses a write whose file changed since the
+  // panel loaded it. `pendingWritePayload` is kept so an "occupied" answer can
+  // be re-sent with the user's explicit override consent, and a stale answer can
+  // immediately rebase onto the stamp the backend just read.
+  property string pendingWritePayload: ""
+  property var pendingOccupied: null
+  property var menuStamp: null
+  property string menuCheckThenWrite: ""
+
   // Menu entry setup (first-run)
   property bool menuEntryChecked: false
   // False when the backend cannot certify bindings.lua: every save is refused, so
@@ -136,7 +145,7 @@ Item {
   // worker keeps its own deadline: a 15 s refresh must not shorten a 70 s save
   // that was already in flight.
   function scheduleWatchdog() {
-    var workers = [listProc, setProc, resetProc, enableProc, disableProc,
+    var workers = [listProc, setProc, overrideProc, resetProc, enableProc, disableProc,
                    menuSetupCheckProc, menuSetupWriteProc, menuRemoveProc,
                    refreshMenuProc]
     var soonest = 0
@@ -158,7 +167,7 @@ Item {
   }
 
   function saveKeybinding(key, desc, cmd, action, oldKey, overrideConflict, oldDesc, oldCmd, oldAction) {
-    root.startWorker(setProc, 70000, JSON.stringify({
+    var payload = {
       key: key,
       description: desc,
       command: cmd,
@@ -167,10 +176,51 @@ Item {
       old_description: oldDesc || "",
       old_command: oldCmd || "",
       old_action: oldAction || "",
+      // The snapshot the dialog opened against. The backend compares it under
+      // its writer lock and returns "stale" instead of replacing newer bytes.
+      expected_stamp: root.modelData.bindings_stamp || null,
+      // Consent is not a field in a normal save: it is the dedicated
+      // `override` verb, chosen below only when the dialog already showed the
+      // conflict.
       // A row that was switched off stays off after an edit: this used to be the
       // only control on a disabled row, and saving re-enabled the shortcut.
       keep_disabled: !!(editDialog.itemData && editDialog.itemData.status === "disabled")
-    }))
+    }
+    root.pendingWritePayload = JSON.stringify(payload)
+    // The dedicated verb is the consent decision; the generic `set` verb never
+    // carries an override flag.
+    root.startWorker(overrideConflict === true ? overrideProc : setProc,
+                     70000, root.pendingWritePayload)
+  }
+
+  // The backend re-checked the chord at save time and found a binding the
+  // dialog's model did not know about: show it and ask again. The resend uses
+  // the dedicated `override` verb, the same structural consent path.
+  function resendWithConsent() {
+    if (!root.pendingWritePayload) return
+    root.startWorker(overrideProc, 70000, root.pendingWritePayload)
+  }
+
+  function occupiedMessage(parsed) {
+    if (parsed && parsed.warning) return parsed.warning + "\n\nOverride anyway?"
+    var names = []
+    var list = (parsed && parsed.existing) || []
+    for (var i = 0; i < list.length; i++) {
+      names.push('"' + root.plainText(list[i].description || "") + '"')
+    }
+    var key = (parsed && parsed.key) || (editDialog.actionKey || "")
+    return "The shortcut " + key + " is already bound to " + names.join(", ")
+      + ".\n\nOverride it and remove the existing binding?"
+  }
+
+  function savedMessage(okMessage, parsed) {
+    var overridden = (parsed && parsed.overridden) || []
+    if (overridden.length === 0) return okMessage
+    var names = []
+    for (var i = 0; i < overridden.length; i++) {
+      names.push('"' + root.plainText(overridden[i].description || "") + '"')
+    }
+    return okMessage + " Replaced: " + names.join(", ")
   }
 
   // The backend answers {"success": bool, "error"?: string} for every write and
@@ -189,19 +239,39 @@ Item {
       root.showToast("Not saved: the backend produced no answer", true)
       return
     }
+    if (parsed.stale === true) {
+      // Another application wrote the file after this editor loaded it. Rebase
+      // onto the snapshot the backend just read: the dialog keeps every field,
+      // so the user's proposed edit is not dropped.
+      if (parsed.stamp && root.modelData) root.modelData.bindings_stamp = parsed.stamp
+      root.showToast("Not saved: the file changed on disk since this dialog opened. "
+                     + "Your edit is still here — review it and save again.", true)
+      return
+    }
+    if (parsed.occupied === true) {
+      // The save-time re-check found an occupied shortcut. Show exactly what is
+      // there and send consent only if the user confirms the override.
+      root.pendingOccupied = parsed
+      overrideConflictDialog.message = root.occupiedMessage(parsed)
+      overrideConflictDialog.opened = true
+      return
+    }
     if (parsed.success === false) {
       // The dialog stays open (the fields keep what the user typed) until a save
       // actually lands.
       root.showToast("Not saved: " + (parsed.error || "the backend refused the change"), true)
       return
     }
+    var saved = root.savedMessage(okMessage, parsed)
     if (parsed.reload_success === false) {
       var why = (parsed.reload_errors || "").split("\n")[0]
-      root.showToast(okMessage + (why ? " — but Hyprland rejected the file: " + why
-                                       : " (hyprctl reload reported an error)"), true)
+      root.showToast(saved + (why ? " — but Hyprland rejected the file: " + why
+                                  : " (hyprctl reload reported an error)"), true)
     } else {
-      root.showToast(okMessage)
+      root.showToast(saved)
     }
+    root.pendingWritePayload = ""
+    root.pendingOccupied = null
     if (editDialog.opened) editDialog.opened = false
   }
 
@@ -213,19 +283,24 @@ Item {
       key: key,
       default_key: defaultKey || "",
       description: (description === undefined || description === null) ? "" : description,
-      action: (action === undefined || action === null) ? "" : action
+      action: (action === undefined || action === null) ? "" : action,
+      expected_stamp: root.modelData.bindings_stamp || null
     }))
   }
 
   function enableKeybinding(key) {
-    root.startWorker(enableProc, 70000, JSON.stringify({ key: key }))
+    root.startWorker(enableProc, 70000, JSON.stringify({
+      key: key,
+      expected_stamp: root.modelData.bindings_stamp || null
+    }))
   }
 
   function disableKeybinding(key, description, action) {
     root.startWorker(disableProc, 70000, JSON.stringify({
       key: key,
       description: (description === undefined || description === null) ? "" : description,
-      action: (action === undefined || action === null) ? "" : action
+      action: (action === undefined || action === null) ? "" : action,
+      expected_stamp: root.modelData.bindings_stamp || null
     }))
   }
 
@@ -444,6 +519,36 @@ Item {
     }
   }
 
+  // Dedicated consent verb: the dialog calls this only from its override
+  // confirmation (or the panel's save-time conflict dialog). A normal save must
+  // never use it.
+  Process {
+    id: overrideProc
+    command: [Quickshell.env("HOME") + "/.config/omarchy/plugins/meviusisback.keybinds/backend/keybinds_manager.py", "override"]
+    stdinEnabled: true
+    property string pendingPayload: ""
+    property bool watchdogStopped: false
+    property double deadline: 0
+    onStarted: {
+      if (pendingPayload.length === 0) {
+        signal(15)
+        return
+      }
+      write(pendingPayload)
+      pendingPayload = ""
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var wasStopped = watchdogStopped
+        watchdogStopped = false
+        if (wasStopped) return
+        root.loadData()
+        root.handleWriteResult(text, "Keybinding saved & applied to Hyprland!")
+      }
+    }
+  }
+
   Process {
     id: resetProc
     command: [Quickshell.env("HOME") + "/.config/omarchy/plugins/meviusisback.keybinds/backend/keybinds_manager.py", "reset"]
@@ -537,6 +642,7 @@ Item {
         var wasStopped = watchdogStopped
         watchdogStopped = false
         if (wasStopped) {
+          root.menuCheckThenWrite = ""
           menuEntryChecked = true
           return
         }
@@ -547,16 +653,36 @@ Item {
           if (parsed.success === false) {
             // Not offering to write into a file it cannot read is right; staying
             // silent about why the plugin never appears in the launcher is not.
+            root.menuCheckThenWrite = ""
             root.showToast("Could not read the Omarchy menu file, so the launcher entry was skipped: "
                            + (parsed.error || parsed.message || "unknown error"), true)
             menuEntryChecked = true
             return
           }
+          root.menuStamp = parsed.stamp || null
           root.launcherEntryInstalled = parsed.exists
+          // A queued install/remove re-checks right before writing, so it always
+          // sends the stamp the file has NOW rather than the one from open().
+          if (root.menuCheckThenWrite !== "") {
+            var verb = root.menuCheckThenWrite
+            root.menuCheckThenWrite = ""
+            menuEntryChecked = true
+            if (verb === "remove") {
+              menuRemoveProc.running = false
+              menuRemoveProc.running = true
+              root.armWatchdog(menuRemoveProc, 15000)
+            } else {
+              menuSetupWriteProc.running = false
+              menuSetupWriteProc.running = true
+              root.armWatchdog(menuSetupWriteProc, 15000)
+            }
+            return
+          }
           if (!parsed.exists) {
             menuSetupDialog.opened = true
           }
         } catch (e) {
+          root.menuCheckThenWrite = ""
           console.warn("KeybindsPanel: Failed to parse menu-check json:", e)
         }
         menuEntryChecked = true
@@ -567,8 +693,14 @@ Item {
   Process {
     id: menuSetupWriteProc
     command: [Quickshell.env("HOME") + "/.config/omarchy/plugins/meviusisback.keybinds/backend/keybinds_manager.py", "menu-install"]
+    stdinEnabled: true
+    property string pendingPayload: ""
     property bool watchdogStopped: false
     property double deadline: 0
+    onStarted: {
+      write(JSON.stringify({ expected_stamp: root.menuStamp }) + "\n")
+      pendingPayload = ""
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -581,7 +713,10 @@ Item {
         }
         try {
           var parsed = JSON.parse(text)
-          if (parsed.success) {
+          if (parsed.stale === true) {
+            root.menuStamp = parsed.stamp || null
+            root.showToast(parsed.message || "The launcher menu changed on disk; try again.", true)
+          } else if (parsed.success) {
             root.launcherEntryInstalled = true
             root.showToast(parsed.message || "Added Keybindings Manager to launcher!")
             refreshMenuProc.running = true
@@ -609,8 +744,14 @@ Item {
   Process {
     id: menuRemoveProc
     command: [Quickshell.env("HOME") + "/.config/omarchy/plugins/meviusisback.keybinds/backend/keybinds_manager.py", "menu-remove"]
+    stdinEnabled: true
+    property string pendingPayload: ""
     property bool watchdogStopped: false
     property double deadline: 0
+    onStarted: {
+      write(JSON.stringify({ expected_stamp: root.menuStamp }) + "\n")
+      pendingPayload = ""
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -619,7 +760,10 @@ Item {
         if (wasStopped) return
         try {
           var parsed = JSON.parse(text)
-          if (parsed.success) {
+          if (parsed.stale === true) {
+            root.menuStamp = parsed.stamp || null
+            root.showToast(parsed.message || "The launcher menu changed on disk; try again.", true)
+          } else if (parsed.success) {
             root.launcherEntryInstalled = false
             root.showToast(parsed.message || "Removed from launcher.")
             refreshMenuProc.running = true
@@ -646,10 +790,10 @@ Item {
     repeat: false
     onTriggered: {
       var now = Date.now()
-      var workers = [listProc, setProc, resetProc, enableProc, disableProc,
+      var workers = [listProc, setProc, overrideProc, resetProc, enableProc, disableProc,
                      menuSetupCheckProc, menuSetupWriteProc, menuRemoveProc,
                      refreshMenuProc]
-      var writers = [setProc, resetProc, enableProc, disableProc]
+      var writers = [setProc, overrideProc, resetProc, enableProc, disableProc]
       var stoppedList = false
       var stoppedWriter = false
       var stoppedOther = false
@@ -926,15 +1070,12 @@ Item {
                 : "Add Keybindings Manager to Omarchy launcher"
               horizontalPadding: Style.space(10)
               onClicked: {
-                if (root.launcherEntryInstalled) {
-                  menuRemoveProc.running = false
-                  menuRemoveProc.running = true
-                  root.armWatchdog(menuRemoveProc, 15000)
-                } else {
-                  menuSetupWriteProc.running = false
-                  menuSetupWriteProc.running = true
-                  root.armWatchdog(menuSetupWriteProc, 15000)
-                }
+                // Re-check first: the write then compares-and-swaps against the
+                // file as it is now.
+                root.menuCheckThenWrite = root.launcherEntryInstalled ? "remove" : "install"
+                menuSetupCheckProc.running = false
+                menuSetupCheckProc.running = true
+                root.armWatchdog(menuSetupCheckProc, 15000)
               }
             }
           }
@@ -1916,8 +2057,13 @@ Item {
         confirmText: "Add"
         cancelText: "Not now"
         onConfirmed: {
-          menuSetupWriteProc.running = true
-          root.armWatchdog(menuSetupWriteProc, 15000)
+          // Re-check just before writing so the install carries the file's
+          // current stamp, not the one from when the panel opened.
+          root.menuCheckThenWrite = "install"
+          menuSetupDialog.opened = false
+          menuSetupCheckProc.running = false
+          menuSetupCheckProc.running = true
+          root.armWatchdog(menuSetupCheckProc, 15000)
         }
         onCanceled: {
           menuEntryChecked = true
@@ -1936,6 +2082,26 @@ Item {
         apps: (root.modelData && root.modelData.apps) || []
         onSaved: function(key, desc, cmd, act, oldK, overrideConf, oldT, oldC, oldDsp) {
           root.saveKeybinding(key, desc, cmd, act, oldK, overrideConf, oldT, oldC, oldDsp)
+        }
+      }
+
+      // Save-time collision: the backend re-checked the chord and found a
+      // binding the dialog did not know about. Consent is sent from this
+      // confirm button only; cancelling leaves the binding untouched.
+      ConfirmDialog {
+        id: overrideConflictDialog
+        anchors.fill: parent
+        z: 110
+        message: ""
+        confirmText: "Override"
+        cancelText: "Keep editing"
+        onConfirmed: {
+          overrideConflictDialog.opened = false
+          root.resendWithConsent()
+        }
+        onCanceled: {
+          overrideConflictDialog.opened = false
+          root.pendingOccupied = null
         }
       }
 

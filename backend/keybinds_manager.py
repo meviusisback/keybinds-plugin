@@ -19,6 +19,13 @@ from pathlib import Path
 import tempfile
 import stat
 import configparser
+import hashlib
+import contextlib
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Linux is the only supported target
+    fcntl = None
 
 def _trusted_binary(name: str) -> str:
     """An absolute path to ``name``, or "" when no trustworthy one exists.
@@ -893,6 +900,188 @@ def _chord_has_other_live_bind(chord: str, description: str, action: str,
             continue
         return True
     return False
+
+
+def _row_identity_matches(row, entry) -> bool:
+    """True when ``row`` is the binding ``entry`` describes.
+
+    Compared by value (description + action), not by chord alone: two bindings
+    can share a chord, and the one being edited must not count as an obstacle.
+    """
+    if not row or not entry:
+        return False
+    row_desc = (row.get("description_raw", row.get("description", "")) or "").strip().lower()
+    entry_desc = (entry.get("description", "") or "").strip().lower()
+    return (row_desc == entry_desc
+            and _identity_value(row.get("action")) == _identity_value(entry.get("action")))
+
+
+def _occupied_bindings(chord: str, previous_entry=None) -> list:
+    """Existing bindings that this save would remove or shadow on ``chord``.
+
+    The row being edited is excluded by identity. A shipped default still counts
+    when the chord is live (no trailing unbind), because every save on a default
+    chord emits ``hl.unbind`` and therefore removes it: that is an override and
+    needs the user's separate consent.
+    """
+    if not chord:
+        return []
+    occupied = []
+    disabled = _chords_disabled_by_unbind()
+    try:
+        user_rows = parse_user_bindings()["binds"]
+    except Exception:  # noqa: BLE001 — an unreadable file is already refused elsewhere
+        user_rows = []
+    for row in user_rows:
+        if row.get("key") != chord:
+            continue
+        if previous_entry and _row_identity_matches(row, previous_entry):
+            continue
+        occupied.append({
+            "key": row.get("key", chord),
+            "description": row.get("description", ""),
+            "command": row.get("command", ""),
+            "action": row.get("action", ""),
+            "source": "user",
+        })
+    if chord not in disabled:
+        for default in parse_default_bindings():
+            if normalize_key_chord(default.get("key", "")) != chord:
+                continue
+            if previous_entry and _row_identity_matches(default, previous_entry):
+                continue
+            occupied.append({
+                "key": chord,
+                "description": default.get("description", ""),
+                "command": default.get("command", ""),
+                "action": default.get("action", ""),
+                "source": "default",
+            })
+    return occupied
+
+
+_BIND_DECL_RE = re.compile(
+    r'\b(?:o|hl)\s*[.:]\s*(?:bind|bind_toggle|bind_hold|unbind)\w*\s*\(')
+_CONF_BIND_RE = re.compile(
+    r'(?m)^\s*(?:bind|binde|bindm|bindl|bindr|bindt|bindo|bindn|bindd|bindi)\s*=')
+_SOURCE_LINE_RE = re.compile(r'(?m)^\s*source\s*=\s*(.+?)\s*$')
+_LUA_SOURCE_RE = re.compile(r'\b(?:dofile|require)\s*\(\s*(["\'])(.*?)\1\s*\)')
+
+
+def _file_registers_bindings(path: str) -> bool:
+    """True when ``path`` contains a binding declaration the plugin did not parse.
+
+    Comments and strings are masked for Lua so a commented-out example or a
+    description mentioning ``o.bind`` does not count. An unreadable file is
+    treated as containing bindings (fail closed).
+    """
+    try:
+        text = _read_bounded_regular_file(path)
+    except Exception:  # noqa: BLE001 — unreadable means "cannot certify"
+        return True
+    if text is None:
+        return True
+    if not text:
+        return False
+    if path.lower().endswith(".conf"):
+        code = re.sub(r'(?m)#.*$', '', text)
+    else:
+        code = _code_only(text)
+    return bool(_BIND_DECL_RE.search(code) or _CONF_BIND_RE.search(code))
+
+
+def _resolve_source_path(value: str, config_dir: str) -> str:
+    text = (value or "").strip().strip("\"'")
+    if not text or "$" in text or "{" in text:
+        return ""
+    text = os.path.expanduser(os.path.expandvars(text))
+    if not os.path.isabs(text):
+        text = os.path.join(config_dir, text)
+    return text
+
+
+def _source_paths(text: str, config_dir: str) -> list:
+    """Literal files a Lua/conf config pulls in (no shell-expression guessing)."""
+    paths = []
+    for match in _SOURCE_LINE_RE.finditer(text):
+        resolved = _resolve_source_path(match.group(1), config_dir)
+        if resolved:
+            paths.append(resolved)
+    for match in _LUA_SOURCE_RE.finditer(text):
+        module = match.group(2)
+        if module.startswith("default."):
+            continue  # Omarchy's shipped defaults are parsed separately
+        if module.startswith("hypr."):
+            paths.append(os.path.join(
+                config_dir, module[len("hypr."):].replace(".", os.sep) + ".lua"))
+        elif os.path.isabs(module) or module.endswith((".lua", ".conf")):
+            resolved = _resolve_source_path(module, config_dir)
+            if resolved:
+                paths.append(resolved)
+    return paths
+
+
+def _unscanned_binding_sources() -> list:
+    """Files in the Hyprland config tree that can bind keys but are not parsed.
+
+    The plugin reads ``bindings.lua`` plus Omarchy's defaults only. A user row in
+    a sourced/required file (or a hand-written ``bind =`` in another config file)
+    is therefore invisible to conflict detection; a plain save could shadow it.
+    Fail closed: report those files, and ``set_keybinding`` requires the same
+    explicit override consent before adding or moving a binding.
+    """
+    config_dir = os.path.dirname(os.path.abspath(USER_BINDINGS_PATH))
+    parsed = os.path.realpath(USER_BINDINGS_PATH)
+    found = []
+
+    def add(path):
+        if not path:
+            return
+        try:
+            real = os.path.realpath(path)
+        except OSError:
+            return
+        if real == parsed or not os.path.isfile(real):
+            return
+        if _file_registers_bindings(real) and real not in found:
+            found.append(real)
+
+    try:
+        names = sorted(os.listdir(config_dir))[:512]
+    except OSError:
+        names = []
+    for name in names:
+        if not name.endswith((".lua", ".conf")):
+            continue
+        path = os.path.join(config_dir, name)
+        if os.path.realpath(path) == parsed:
+            continue
+        add(path)
+
+    for name in ("hyprland.conf", "hyprland.lua",
+                 os.path.basename(USER_BINDINGS_PATH)):
+        path = os.path.join(config_dir, name)
+        try:
+            text = _read_bounded_regular_file(path)
+        except Exception:  # noqa: BLE001 — an unreadable entry config is itself a limit
+            text = None
+        if not text:
+            continue
+        for target in _source_paths(text, config_dir):
+            add(target)
+    return found
+
+
+def _override_consent(confirm_override=False) -> bool:
+    """The one place that decides whether removing a binding is authorised.
+
+    A plain save is never consent. The separate CLI verb ``override`` calls this
+    with ``confirm_override=True`` after the dialog showed the conflict. There is
+    deliberately no ``override_conflicts``/``force`` alias in the generic set
+    payload or here: those flags were the finding, and a future caller must not
+    re-open the implicit override by passing one.
+    """
+    return bool(confirm_override)
 
 
 def _row_in_file(entry) -> bool:
@@ -1807,6 +1996,309 @@ PRESET_CATALOG = [
 
 _INSTALLED_APPS_CACHE = None
 
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+# --- snapshot stamps and the writer lock ------------------------------------
+#
+# Every write is a compare-and-swap: the editor stamps the snapshot it loaded
+# (mtime + size + content hash) and the writer re-reads the file under a lock,
+# refusing the write when the bytes changed underneath it. ``mtime_ns`` is sent
+# as a string because the panel's JavaScript number cannot represent a
+# nanosecond epoch exactly (it is > 2^53), which would make every retry look
+# stale.
+
+def _stamp_from_raw(raw: bytes, st=None, truncated=None) -> dict:
+    # ``size`` is the real file size from stat (not the bytes we could read):
+    # the reader stops at MAX_FILE_BYTES + 1, and an over-cap file must still
+    # report how big it really is. ``truncated`` says the SHA-256 covers only
+    # that prefix. Writers refuse over-cap files, so this flag is diagnostic,
+    # but it keeps the stamp honest instead of implying a full-content hash.
+    real_size = int(getattr(st, "st_size", len(raw))) if st is not None else len(raw)
+    is_truncated = len(raw) > MAX_FILE_BYTES if truncated is None else bool(truncated)
+    return {
+        "exists": True,
+        "size": real_size,
+        "truncated": is_truncated,
+        "mtime_ns": str(getattr(st, "st_mtime_ns", 0) or 0),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def _absent_stamp() -> dict:
+    return {"exists": False, "size": 0, "truncated": False, "unstable": False,
+            "mtime_ns": "0", "sha256": _EMPTY_SHA256}
+
+
+def _read_fd_stamped(fd, max_bytes: int = MAX_FILE_BYTES):
+    """Read an open regular-file fd and prove the bytes did not move.
+
+    ``fstat`` before and after the read catches an in-place rewrite: a changed
+    size/mtime, or a short read while the file fit under the cap, means the
+    returned bytes are torn. Returns ``(raw, stat, unstable)``.
+    """
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError("not a regular file")
+    chunks = []
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = os.read(fd, min(65536, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    raw = b"".join(chunks)
+    st2 = os.fstat(fd)
+    unstable = (st2.st_size != st.st_size
+                or st2.st_mtime_ns != st.st_mtime_ns
+                or (st.st_size <= max_bytes and len(raw) != st.st_size))
+    return raw, st, unstable
+
+
+def compute_file_stamp(path: str) -> dict:
+    """Snapshot stamp for ``path``: existence, size, mtime and content hash.
+
+    Read failures fail closed: an unreadable path is reported as absent with an
+    ``error`` field, and an in-place rewrite during the read sets ``unstable``
+    (which never matches). The writer refuses to CAS against either.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return _absent_stamp()
+    except OSError as exc:
+        stamp = _absent_stamp()
+        stamp["error"] = str(exc)
+        return stamp
+    try:
+        raw, st, unstable = _read_fd_stamped(fd)
+    except ValueError:
+        stamp = _absent_stamp()
+        stamp["error"] = "not a regular file"
+        return stamp
+    except OSError as exc:
+        stamp = _absent_stamp()
+        stamp["error"] = str(exc)
+        return stamp
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    stamp = _stamp_from_raw(raw, st)
+    stamp["unstable"] = unstable
+    return stamp
+
+
+def _stamp_matches(expected, actual) -> bool:
+    """True when ``expected`` (from the editor) describes ``actual`` (on disk)."""
+    if not isinstance(expected, dict) or not isinstance(actual, dict):
+        return False
+    if expected.get("unstable") or actual.get("unstable"):
+        return False
+    if bool(expected.get("exists")) != bool(actual.get("exists")):
+        return False
+    if not actual.get("exists"):
+        return True
+    try:
+        return (str(expected.get("mtime_ns")) == str(actual.get("mtime_ns"))
+                and int(expected.get("size")) == int(actual.get("size"))
+                and bool(expected.get("truncated", False))
+                == bool(actual.get("truncated", False))
+                and str(expected.get("sha256", "")) == str(actual.get("sha256", "")))
+    except (TypeError, ValueError):
+        return False
+
+
+def _lock_file_path(path: str) -> str:
+    """Stable lock path that never lands beside the user's config file.
+
+    A lock file next to ``bindings.lua`` is permanent by design (removing it
+    would reintroduce the classic unlink race), so a dotfile-managed
+    ``~/.config/hypr -> ~/dotfiles`` link would leave ``bindings.lua.lock`` in
+    the dotfiles repo for ``git add -A``/chezmoi to commit. Keep it in
+    ``$XDG_RUNTIME_DIR`` (per-user, tmpfs, cleared on logout) keyed by a hash of
+    the resolved target, so a writer following a symlink and one using the link
+    share the same lock. Fall back to a per-user temp directory, never the
+    config directory.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime) and os.access(runtime, os.W_OK | os.X_OK):
+        lock_dir = os.path.join(runtime, "meviusisback.keybinds")
+    else:
+        lock_dir = os.path.join(tempfile.gettempdir(),
+                                f"meviusisback-keybinds-{os.getuid()}")
+    digest = hashlib.sha256(os.path.realpath(path).encode("utf-8")).hexdigest()
+    return os.path.join(lock_dir, "bindings-" + digest + ".lock")
+
+
+class _WriterLock:
+    """Identity of the held lock, re-checkable immediately before a commit.
+
+    ``flock`` serialises holders of one inode. A same-user process can unlink or
+    replace the lock path, after which a second instance locks a different inode;
+    comparing ``(st_dev, st_ino)`` against the path at acquisition and again
+    before every commit makes that detectable, so we refuse instead of silently
+    running unserialised.
+    """
+
+    def __init__(self, fd, path, stat_result):
+        self.fd = fd
+        self.path = path
+        self.dev = stat_result.st_dev
+        self.ino = stat_result.st_ino
+
+    def verify(self):
+        try:
+            current = os.stat(self.path, follow_symlinks=False)
+        except OSError as exc:
+            raise ValueError(f"the writer lock disappeared; refusing to commit: {exc}")
+        if stat.S_ISLNK(current.st_mode) or (current.st_dev, current.st_ino) != (self.dev, self.ino):
+            raise ValueError("the writer lock was replaced; refusing to commit")
+
+
+@contextlib.contextmanager
+def _exclusive_file_lock(path: str):
+    """Hold an exclusive advisory lock for the whole read-modify-write.
+
+    A separate lock file is used rather than the config file itself because
+    every successful write replaces the config inode with ``os.replace``; locking
+    the file would leave two writers holding locks on two different inodes. The
+    lock lives outside the config tree (see ``_lock_file_path``) so creating it
+    for a read, or before a refused stale write returns, leaves nothing for git
+    or a dotfile manager to pick up. The yielded token is re-verified right
+    before each commit (``os.replace``).
+    """
+    if fcntl is None:  # pragma: no cover - Linux is the only supported target
+        yield None
+        return
+    lock_path = _lock_file_path(path)
+    directory = os.path.dirname(lock_path) or "."
+    fd = None
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        # Do not trust a pre-existing shared directory (notably the fallback in
+        # /tmp): the lock only serialises our writers if others cannot write it.
+        if stat.S_IMODE(os.stat(directory).st_mode) != 0o700:
+            os.chmod(directory, 0o700)
+        # O_NOFOLLOW: a pre-planted symlink at the lock path must not redirect
+        # the open. The fstat/stat identity check below covers unlinking after
+        # the open (which O_NOFOLLOW alone cannot).
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        held = os.fstat(fd)
+        token = _WriterLock(fd, lock_path, held)
+        token.verify()
+    except OSError as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise ValueError(f"cannot lock {path} for writing: {exc}")
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        # Acquire-then-check: an unlink between open and flock would otherwise
+        # leave us locked on an inode nobody else can see.
+        token.verify()
+        yield token
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+class _StaleCommit(Exception):
+    """Raised when the last-moment CAS inside an atomic writer loses."""
+
+    def __init__(self, stamp, proposed):
+        super().__init__("stale")
+        self.stamp = stamp
+        self.proposed = proposed
+
+
+def _stale_result(current_stamp: dict, proposed) -> dict:
+    return {
+        "success": False,
+        "stale": True,
+        "stamp": current_stamp,
+        "proposed": proposed,
+        "error": ("the file changed on disk since this edit was opened; your "
+                  "change was kept — review it against the new file and save again"),
+    }
+
+
+def _stale_or_none(result):
+    """Return a stale result unchanged, else None (the write either ran or is a
+    successful no-op)."""
+    if isinstance(result, dict) and result.get("stale"):
+        return result
+    return None
+
+
+def _atomic_write_bindings_file(resolved_path: str, content: str, target_dir: str,
+                                exists: bool, writer_lock=None,
+                                expected_stamp=None, proposed=None):
+    """Commit ``content`` with a same-directory temp file + ``os.replace``.
+
+    A concurrent reader sees either the old snapshot or the complete new one,
+    never a truncated/partial file. The owner bits are preserved and group/world
+    write (and read: a command can carry a secret) are stripped. The temp path
+    is verified against the inode we wrote to (a check-then-act is not enough),
+    and the writer lock is re-verified immediately before the replace.
+    """
+    fd, temp_file = tempfile.mkstemp(dir=target_dir, prefix=".bindings_", suffix=".tmp")
+    try:
+        temp_stat = os.fstat(fd)
+        if exists:
+            try:
+                mode = stat.S_IMODE(os.stat(resolved_path).st_mode)
+            except OSError:
+                mode = 0o600
+            mode &= ~(stat.S_IWGRP | stat.S_IWOTH | stat.S_IRGRP | stat.S_IROTH
+                      | stat.S_ISUID | stat.S_ISGID)
+            try:
+                os.fchmod(fd, mode | stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            link_stat = os.lstat(temp_file)
+        except OSError:
+            raise ValueError("temp write path disappeared; refusing to commit")
+        if (stat.S_ISLNK(link_stat.st_mode)
+                or (link_stat.st_dev, link_stat.st_ino)
+                != (temp_stat.st_dev, temp_stat.st_ino)):
+            raise ValueError("temp write path was replaced; refusing to commit")
+        if writer_lock is not None:
+            writer_lock.verify()
+        # Last-moment CAS: the temp file is complete, so this is the narrowest
+        # window we can offer a non-cooperating writer. (The lock cannot stop
+        # one; it only serialises our own writers.)
+        if expected_stamp is not None:
+            current_stamp = compute_file_stamp(resolved_path)
+            if not _stamp_matches(expected_stamp, current_stamp):
+                raise _StaleCommit(current_stamp, proposed)
+        os.replace(temp_file, resolved_path)
+    except BaseException:
+        if os.path.exists(temp_file):
+            try:
+                os.unlink(temp_file)
+            except BaseException:
+                pass
+        raise
+
 
 def _read_bounded_regular_file(path: str, max_bytes: int = MAX_FILE_BYTES):
     """Read at most ``max_bytes`` from ``path``, never blocking on a FIFO.
@@ -2528,6 +3020,7 @@ def build_complete_model():
     for _item in all_active:
         if _blocked_reason and not _item.get("blocked_reason"):
             _item["blocked_reason"] = _blocked_reason
+    unscanned_sources = _unscanned_binding_sources()
     return {
         "active": all_active,
         # The panel gates Edit and draws the file-level banner from these: without
@@ -2544,6 +3037,14 @@ def build_complete_model():
         "total_conflicts": len(conflicts),
         "mouse_settings": get_mouse_scroll_settings(),
         "user_bindings_file": USER_BINDINGS_PATH,
+        # Snapshot the editor started from. Save verbs send it back and are
+        # refused as stale when another application wrote the file meanwhile.
+        "bindings_stamp": compute_file_stamp(USER_BINDINGS_PATH),
+        # Conflict detection covers bindings.lua plus Omarchy's defaults. A
+        # sourced/required file that also binds keys makes it incomplete, so the
+        # panel can warn and the writer requires explicit override consent.
+        "unscanned_binding_sources": unscanned_sources,
+        "detection_limited": bool(unscanned_sources),
     }
 
 
@@ -2657,18 +3158,16 @@ def _written_bind_identity(entry):
 LUAC_NAMES = ("luac", "luac5.4", "luac5.3", "luac4")
 
 
-def _lua_compile_error(text: str) -> str:
+def _lua_compile_error(text: str, luac: str = "") -> str:
     """First line of the Lua compiler's complaint about ``text``, or "".
 
     ``luac -p`` only parses (no execution), so the ``hl``/``o`` helpers being
-    runtime globals is fine. No compiler installed -> "" (the shape checks above
-    are all there is, which is why they stay).
+    runtime globals is fine. With no trusted compiler this returns ""; the
+    fail-closed refusal for that case lives in ``_assert_lua_compiles`` so every
+    write (not just a function row) is refused rather than silently unchecked.
     """
-    luac = next((p for p in (_trusted_binary(n) for n in LUAC_NAMES) if p), "")
+    luac = luac or next((p for p in (_trusted_binary(n) for n in LUAC_NAMES) if p), "")
     if not luac:
-        # Nothing to compare against here: the "no compiler" refusal lives in
-        # _assert_lua_compiles, which knows the ORIGINAL text and can therefore
-        # blame only the edit (an existing function row must not block every save).
         return ""
     if not text.strip():
         return ""
@@ -2785,23 +3284,21 @@ def _assert_lua_compiles(text: str, original: str = "") -> None:
     plugin has always preserved such bytes verbatim), but a file that compiled
     before must still compile - otherwise one bad save makes Hyprland drop every
     user override in it.
+
+    The compile check is mandatory. If no trusted ``luac`` can be resolved or
+    run, the result is unverifiable and MUST be refused: an unperformed check is
+    not a pass. (The shape checks are a token stack, not a parser, so they cannot
+    substitute for it.)
     """
-    # A function body is the one action the shape checks cannot prove (they are a
-    # token stack, not a parser). With no trusted compiler, refuse to ADD one
-    # rather than write a bindings.lua Hyprland drops entirely and report "saved";
-    # a file that already had one stays editable, so the row can still be fixed.
-    if not any(_trusted_binary(n) for n in LUAC_NAMES):
-        # COUNT, not presence: a file that already holds one function literal used
-        # to whitelist every later one, which is exactly the case this gate exists
-        # for (a compiler-less host writing a bindings.lua Hyprland will drop).
-        if _function_token_count(text) > _function_token_count(original):
-            raise ValueError(
-                "this action is a Lua function and no Lua compiler (luac) was found "
-                "to validate it; install lua or use a dispatcher form")
-    error = _lua_compile_error(text)
+    luac = next((p for p in (_trusted_binary(n) for n in LUAC_NAMES) if p), "")
+    if not luac:
+        raise ValueError(
+            "refusing to write: no trusted Lua compiler (luac) was found to "
+            "validate the result; install lua or use a dispatcher form")
+    error = _lua_compile_error(text, luac=luac)
     if not error:
         return
-    if _lua_compile_error(original):
+    if _lua_compile_error(original, luac=luac):
         return  # already broken before us; do not make the user unable to fix it
     raise ValueError(
         "refusing to write: the resulting bindings.lua would not compile ("
@@ -2883,10 +3380,56 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
                         preserve_entry=None, previous_entry=None, override_keys=None,
                         require_absent=None, require_removal=False,
                         no_duplicate_keys=None, unbind_at_end=False,
-                        remove_unbinds_only=None, unbinds_at_end=None):
+                        remove_unbinds_only=None, unbinds_at_end=None,
+                        expected_stamp=None, proposed=None):
+    """Serialise and compare-and-swap a write to bindings.lua.
+
+    The public entry point takes the exclusive writer lock, then delegates to
+    ``_write_user_bindings_locked`` so the whole read-modify-write is atomic
+    with respect to this plugin's other writers. ``expected_stamp`` is the
+    snapshot the editor loaded: when the file no longer matches, the write is
+    refused with a structured ``stale`` result carrying the proposed edit.
+    """
+    cfg_dir = os.path.dirname(USER_BINDINGS_PATH)
+    # Validate before creating anything, exactly like the old body did.
+    _resolve_bindings_write_path(USER_BINDINGS_PATH)
+    os.makedirs(cfg_dir, exist_ok=True)
+    resolved_path, _exists = _resolve_bindings_write_path(USER_BINDINGS_PATH)
+    target_dir = os.path.dirname(resolved_path) or cfg_dir
+    os.makedirs(target_dir, exist_ok=True)
+    with _exclusive_file_lock(resolved_path) as writer_lock:
+        return _write_user_bindings_locked(
+            lines_to_add=lines_to_add,
+            unbinds_to_add=unbinds_to_add,
+            keys_to_remove=keys_to_remove,
+            preserve_entry=preserve_entry,
+            previous_entry=previous_entry,
+            override_keys=override_keys,
+            require_absent=require_absent,
+            require_removal=require_removal,
+            no_duplicate_keys=no_duplicate_keys,
+            unbind_at_end=unbind_at_end,
+            remove_unbinds_only=remove_unbinds_only,
+            unbinds_at_end=unbinds_at_end,
+            expected_stamp=expected_stamp,
+            proposed=proposed,
+            _writer_lock=writer_lock,
+        )
+
+
+def _write_user_bindings_locked(lines_to_add=None, unbinds_to_add=None, keys_to_remove=None,
+                                preserve_entry=None, previous_entry=None, override_keys=None,
+                                require_absent=None, require_removal=False,
+                                no_duplicate_keys=None, unbind_at_end=False,
+                                remove_unbinds_only=None, unbinds_at_end=None,
+                                expected_stamp=None, proposed=None,
+                                _writer_lock=None):
     """
     Safely modify ~/.config/hypr/bindings.lua.
     Preserves comments and mouse bindings, ensures clean formatted sections.
+
+    Callers go through ``write_user_bindings``, which holds the writer lock for
+    the whole body.
 
     ``preserve_entry`` / ``previous_entry``: an existing o.bind/o.bind_toggle
     whose key is in ``keys_to_remove`` is removed only if it is *the same
@@ -2937,6 +3480,7 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
     os.makedirs(target_dir, exist_ok=True)
 
     existing_content = ""
+    current_stamp = _absent_stamp()
     # Open the resolved target directly (no isfile() pre-check -> no TOCTOU
     # window in which a FIFO could be swapped in to block the open).
     if exists:
@@ -2950,10 +3494,11 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
             raise ValueError(f"refusing to operate on non-regular path: {USER_BINDINGS_PATH}")
         if src_fd is not None:
             try:
-                if not stat.S_ISREG(os.fstat(src_fd).st_mode):
-                    raise ValueError(f"refusing non-regular file: {USER_BINDINGS_PATH}")
-                with os.fdopen(src_fd, "rb") as f:
-                    raw = f.read(MAX_FILE_BYTES + 1)
+                raw, src_stat, unstable = _read_fd_stamped(src_fd)
+                if unstable:
+                    raise ValueError(
+                        "the bindings file changed while it was being read; "
+                        "nothing was written — try again")
                 if len(raw) > MAX_FILE_BYTES:
                     # Byte-exact cap like the menu path (round-2 filesystem
                     # review): a text-mode read(n) counts CHARACTERS, so a
@@ -2963,17 +3508,34 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
                     raise ValueError(
                         f"file exceeds the {MAX_FILE_BYTES}-byte cap, refusing to edit: {USER_BINDINGS_PATH}")
                 existing_content = raw.decode("utf-8")
-            except BaseException:
+                current_stamp = _stamp_from_raw(raw, src_stat)
+            finally:
                 try:
                     os.close(src_fd)
                 except OSError:
                     pass
-                raise
             # The .bak is written only after the statement proofs pass (see
             # below): a refused edit must not destroy the previous known-good
             # backup while telling the user that nothing was written.
 
-    original_content_for_backup = existing_content
+    # Compare-and-swap BEFORE any modification: an editor that started from an
+    # older snapshot must not replace bytes another application wrote (the whole
+    # point of the finding). The lock is already held, so our own writers cannot
+    # interleave either.
+    if expected_stamp is not None and not _stamp_matches(expected_stamp, current_stamp):
+        if proposed is None:
+            proposed = {
+                "lines_to_add": lines_to_add,
+                "unbinds_to_add": unbinds_to_add,
+                "keys_to_remove": keys_to_remove,
+                "preserve_entry": preserve_entry,
+                "previous_entry": previous_entry,
+                "override_keys": override_keys,
+                "remove_unbinds_only": remove_unbinds_only,
+                "unbinds_at_end": unbinds_at_end,
+            }
+        return _stale_result(current_stamp, proposed)
+
     bom = "\ufeff" if existing_content.startswith("\ufeff") else ""
     if bom:
         # A BOM is only legal at byte 0. Strip it from the line list and put it
@@ -3480,12 +4042,48 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
             f"the edited bindings file would exceed the {MAX_FILE_BYTES}-byte "
             "cap, refusing to write")
 
+    # FINAL compare-and-swap, after the (possibly slow) Lua compile gate and
+    # immediately before the backup/commit. The entry read can be seconds old;
+    # without this re-read an editor saving in that window would still be
+    # overwritten. The lock token is re-verified too, so a replaced/unlinked
+    # lock cannot leave two writers committing against different inodes.
+    if _writer_lock is not None:
+        _writer_lock.verify()
+    final_raw = b""
+    final_exists = False
+    final_stamp = _absent_stamp()
+    try:
+        final_fd = os.open(resolved_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        final_fd = None
+    except OSError as exc:
+        raise ValueError(f"cannot re-read the bindings file before commit: {exc}")
+    if final_fd is not None:
+        try:
+            final_raw, final_stat, final_unstable = _read_fd_stamped(final_fd)
+        finally:
+            try:
+                os.close(final_fd)
+            except OSError:
+                pass
+        if final_unstable:
+            raise ValueError(
+                "the bindings file changed while it was being re-read; "
+                "nothing was written — try again")
+        final_exists = True
+        final_stamp = _stamp_from_raw(final_raw, final_stat)
+    if expected_stamp is not None and not _stamp_matches(expected_stamp, final_stamp):
+        return _stale_result(final_stamp, proposed)
+    # The .bak must preserve the bytes this commit actually replaces, not the
+    # snapshot read before compilation.
+    backup_content = final_raw.decode("utf-8") if final_exists else ""
+
     # A command that changes nothing must not rewrite bytes: `enable` on a chord
     # with no unbind collapsed the file's blank lines and replaced the inode.
-    if exists and final_content == original_content_for_backup:
+    if final_exists and final_content == backup_content:
         return {"success": True, "key": None, "message": "no change"}
 
-    if exists:
+    if final_exists:
         backup_path = resolved_path + ".bak"
         # Unique temp file + atomic replace instead of O_TRUNC on the predictable
         # .bak path: a planted hard link or symlink there cannot destroy another
@@ -3493,10 +4091,21 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
         # dotfile-managed links keep working.
         bak_fd, bak_tmp = tempfile.mkstemp(dir=target_dir, prefix=".bindings_", suffix=".bak.tmp")
         try:
+            bak_stat = os.fstat(bak_fd)
             with os.fdopen(bak_fd, "w", encoding="utf-8") as bak_f:
-                bak_f.write(original_content_for_backup)
+                bak_f.write(backup_content)
                 bak_f.flush()
                 os.fsync(bak_f.fileno())
+            try:
+                bak_link = os.lstat(bak_tmp)
+            except OSError:
+                raise ValueError("backup temp path disappeared; refusing to commit")
+            if (stat.S_ISLNK(bak_link.st_mode)
+                    or (bak_link.st_dev, bak_link.st_ino)
+                    != (bak_stat.st_dev, bak_stat.st_ino)):
+                raise ValueError("backup temp path was replaced; refusing to commit")
+            if _writer_lock is not None:
+                _writer_lock.verify()
             os.replace(bak_tmp, backup_path)
         except BaseException:
             if os.path.exists(bak_tmp):
@@ -3506,38 +4115,13 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
                     pass
             raise
 
-    fd, temp_file = tempfile.mkstemp(dir=target_dir, prefix=".bindings_", suffix=".tmp")
     try:
-        if exists:
-            try:
-                mode = stat.S_IMODE(os.stat(resolved_path).st_mode)
-            except OSError:
-                mode = 0o600
-            # Keep the owner bits, drop group/world WRITE: this file is Lua that
-            # Hyprland executes, and the plugin must not hand back a writable copy.
-            # Owner-only, like the .bak and the compile temp this same save writes:
-            # a bind command can carry a secret, and group/world read leaked it.
-            mode &= ~(stat.S_IWGRP | stat.S_IWOTH | stat.S_IRGRP | stat.S_IROTH
-                      | stat.S_ISUID | stat.S_ISGID)
-            try:
-                os.fchmod(fd, mode | stat.S_IRUSR | stat.S_IWUSR)
-            except OSError:
-                pass
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(final_content)
-            f.flush()
-            os.fsync(f.fileno())
-        if os.path.islink(temp_file):
-            os.unlink(temp_file)
-            raise ValueError("temp write path is a symlink")
-        os.replace(temp_file, resolved_path)
-    except BaseException:
-        if os.path.exists(temp_file):
-            try:
-                os.unlink(temp_file)
-            except BaseException:
-                pass
-        raise
+        _atomic_write_bindings_file(resolved_path, final_content, target_dir,
+                                    final_exists, writer_lock=_writer_lock,
+                                    expected_stamp=expected_stamp,
+                                    proposed=proposed)
+    except _StaleCommit as exc:
+        return _stale_result(exc.stamp, proposed)
 
 
 class OutputTooLarge(RuntimeError):
@@ -3682,18 +4266,46 @@ def reload_hyprland():
 
 
 def set_keybinding(key: str, description: str, command: str, action: str = "", old_key: str = "",
-                   override_conflicts: bool = True,
                    old_description: str = "", old_command: str = "", old_action: str = "",
-                   keep_disabled: bool = False):
+                   keep_disabled: bool = False, confirm_override: bool = False,
+                   expected_stamp=None):
     """Set, modify, or replace a keybinding.
 
     ``old_description`` / ``old_command`` / ``old_action`` describe the binding
     being edited in place. They are what identifies the exact line to replace
     when several bindings share the chord (a rename changes both the
     description and the command, so key alone cannot find it).
+
+    Removing an occupied chord is never implicit: the save re-checks the current
+    file and returns ``{"occupied": True, "existing": [...]}`` unless the caller
+    passed the user's separate ``confirm_override`` consent (the dedicated CLI
+    ``override`` verb supplies it; the generic ``set`` verb never does).
+    ``expected_stamp`` is the snapshot the editor loaded; a mismatch returns a
+    ``{"stale": True, "proposed": ...}`` result without touching the file.
+
+    The stamp is what makes the consent decision sound: with it, the locked CAS
+    catches every racing write. Without one, a binding that appears between the
+    occupancy check and the write is not re-checked, so consent there is
+    advisory rather than a guarantee.
+
+    The backend trusts its stdin peer. ``confirm_override`` comes from the
+    dedicated CLI ``override`` verb, which the dialog invokes only after showing
+    the conflict; the split is structural, not a defence against another
+    same-user process that can already write the panel's stdin.
     """
     norm_key = normalize_key_chord(key)
     norm_old_key = normalize_key_chord(old_key) if old_key else ""
+    proposed = {
+        "key": key,
+        "description": description,
+        "command": command,
+        "action": action,
+        "old_key": old_key,
+        "old_description": old_description,
+        "old_command": old_command,
+        "old_action": old_action,
+        "keep_disabled": keep_disabled,
+    }
 
     # A keep-disabled save appends an unbind for the WHOLE chord: if another of your
     # bindings lives there it would be switched off. Refuse BEFORE anything is
@@ -3839,11 +4451,54 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
                 break
     binds = [bind_entry]
 
+    # Report a stale snapshot before the consent decision: the model an editor
+    # used to decide "occupied" may itself be out of date. This pre-lock read is
+    # only a precision aid (it refuses earlier and keeps the proposed edit in the
+    # response); the check inside write_user_bindings runs under the writer lock
+    # and stays authoritative.
+    if expected_stamp is not None:
+        current_stamp = compute_file_stamp(USER_BINDINGS_PATH)
+        if not _stamp_matches(expected_stamp, current_stamp):
+            return _stale_result(current_stamp, proposed)
+
+    consent = _override_consent(confirm_override=confirm_override)
+    overridden = []
     override_keys = []
-    if not in_place and override_conflicts:
-        override_keys = [norm_key]
+    if not in_place:
+        # Re-check the chord against the CURRENT file at save time, not against
+        # the panel's possibly stale model. Without explicit consent an occupied
+        # shortcut is left exactly as it is and reported back with its details.
+        occupied = _occupied_bindings(norm_key, previous_entry)
+        limited_sources = _unscanned_binding_sources()
+        if not consent and (occupied or limited_sources):
+            warning = ""
+            if limited_sources:
+                shown = ", ".join(os.path.basename(p) for p in limited_sources[:5])
+                warning = ("conflict detection is limited: these files can bind keys "
+                           "but are not parsed by this plugin (" + shown + "). "
+                           "Confirm the override before adding or moving a binding.")
+            if occupied:
+                warning = ("this shortcut is already bound; " + warning).strip()
+            return {
+                "success": False,
+                "occupied": True,
+                "requires_override": True,
+                "key": norm_key,
+                "existing": occupied,
+                "occupied_by": occupied,
+                "detection_limited": bool(limited_sources),
+                "unscanned_binding_sources": limited_sources,
+                "warning": warning,
+                "proposed": proposed,
+                "error": (warning or "this shortcut is already bound; confirm the "
+                          "override before replacing the existing binding"),
+            }
+        if consent:
+            override_keys = [norm_key]
+            overridden = occupied
     try:
-        write_user_bindings(lines_to_add=binds, unbinds_to_add=unbinds_to_add, keys_to_remove=keys_to_clean,
+        write_result = write_user_bindings(
+                            lines_to_add=binds, unbinds_to_add=unbinds_to_add, keys_to_remove=keys_to_clean,
                             preserve_entry=binds[0], previous_entry=previous_entry,
                             override_keys=override_keys,
                             # An in-place edit replaces one row; if the output ends
@@ -3866,9 +4521,13 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
                             # the SAME write: a separate second write used to fail on
                             # an oversized file after the first had already committed
                             # a live bind with no unbind, while reporting "Not saved".
-                            unbinds_at_end=[norm_key] if keep_disabled else None)
+                            unbinds_at_end=[norm_key] if keep_disabled else None,
+                            expected_stamp=expected_stamp, proposed=proposed)
     except ValueError as e:
         return {"success": False, "error": str(e)}
+    stale = _stale_or_none(write_result)
+    if stale is not None:
+        return stale
     reload_status = reload_hyprland()
 
     return {
@@ -3876,6 +4535,7 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
         "key": norm_key,
         "old_key": norm_old_key,
         "description": description,
+        "overridden": overridden,
         "reload": reload_status,
         "reload_success": bool(reload_status.get("success", False)),
         "reload_errors": reload_status.get("config_errors", ""),
@@ -3883,17 +4543,20 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
 
 
 def reset_keybinding(key: str, default_key: str = "", description: str = "",
-                     action: str = ""):
+                     action: str = "", expected_stamp=None):
     """Reset a keybinding back to default Omarchy configuration.
 
     ``description`` + ``action`` name ONE row: two binds can share a chord
     (Omarchy ships ALT+TAB with two actions), and deleting by chord alone removed a
-    sibling the user never clicked.
+    sibling the user never clicked. ``expected_stamp`` makes the delete a
+    compare-and-swap: a file changed since the panel loaded is left untouched.
     """
     norm_key = normalize_key_chord(key)
     norm_def = normalize_key_chord(default_key) if default_key else ""
     identity = {"key": norm_key, "description": description, "action": action} \
         if (description or action) else None
+    proposed = {"key": key, "default_key": default_key,
+                "description": description, "action": action}
 
     if not norm_key or not _key_is_plausible(norm_key):
         return {"success": False, "error": "Invalid key combination"}
@@ -3961,13 +4624,20 @@ def reset_keybinding(key: str, default_key: str = "", description: str = "",
             # still part of the reset: a MOVED override leaves its hl.unbind behind,
             # and dropping it here left the shipped shortcut dead while the panel
             # toasted success.
-            write_user_bindings(keys_to_remove=keys_to_remove, previous_entry=identity,
-                                require_removal=True)
+            write_result = write_user_bindings(
+                keys_to_remove=keys_to_remove, previous_entry=identity,
+                require_removal=True, expected_stamp=expected_stamp,
+                proposed=proposed)
         else:
-            write_user_bindings(keys_to_remove=keys_to_remove,
-                                require_absent=keys_to_remove, require_removal=has_statement)
+            write_result = write_user_bindings(
+                keys_to_remove=keys_to_remove,
+                require_absent=keys_to_remove, require_removal=has_statement,
+                expected_stamp=expected_stamp, proposed=proposed)
     except ValueError as e:
         return {"success": False, "error": str(e)}
+    stale = _stale_or_none(write_result)
+    if stale is not None:
+        return stale
     reload_status = reload_hyprland()
     # The write is what success means; a failed reload is reported separately so
     # the panel cannot say "not saved" about a change that landed.
@@ -3975,7 +4645,8 @@ def reset_keybinding(key: str, default_key: str = "", description: str = "",
             "reload_success": bool(reload_status.get("success", False))}
 
 
-def disable_keybinding(key: str, description: str = "", action: str = ""):
+def disable_keybinding(key: str, description: str = "", action: str = "",
+                       expected_stamp=None):
     """Disable a keybinding.
 
     With a row identity (description + action) only that statement is touched and
@@ -3991,23 +4662,30 @@ def disable_keybinding(key: str, description: str = "", action: str = ""):
         return {"success": False, "error": "Invalid key combination"}
     entry = {"key": norm_key, "description": description, "action": action} \
         if (description or action) else None
+    proposed = {"key": key, "description": description, "action": action}
     try:
-        write_user_bindings(unbinds_to_add=[norm_key],
-                            keys_to_remove=[] if entry else [norm_key],
-                            previous_entry=entry,
-                            unbind_at_end=True)
+        write_result = write_user_bindings(
+            unbinds_to_add=[norm_key],
+            keys_to_remove=[] if entry else [norm_key],
+            previous_entry=entry,
+            unbind_at_end=True, expected_stamp=expected_stamp,
+            proposed=proposed)
     except ValueError as e:
         return {"success": False, "error": str(e)}
+    stale = _stale_or_none(write_result)
+    if stale is not None:
+        return stale
     reload_status = reload_hyprland()
     return {"success": True, "key": norm_key, "reload": reload_status,
             "reload_success": bool(reload_status.get("success", False))}
 
 
-def enable_keybinding(key: str):
+def enable_keybinding(key: str, expected_stamp=None):
     """Re-enable a previously disabled default keybinding by removing its unbind."""
     norm_key = normalize_key_chord(key)
     if not norm_key or not _key_is_plausible(norm_key):
         return {"success": False, "error": "Invalid key combination"}
+    proposed = {"key": key}
     try:
         # Enabling a chord with no unbind at all is an honest no-op success; any
         # unbind form that cannot be removed must be refused.
@@ -4016,9 +4694,14 @@ def enable_keybinding(key: str):
                       or _file_mentions_unbind(content, norm_key))
         # Remove ONLY the hl.unbind: the chord's own o.bind lines (the user's
         # command, or one the plugin wrote) must come back to life.
-        write_user_bindings(remove_unbinds_only=[norm_key], require_removal=has_unbind)
+        write_result = write_user_bindings(
+            remove_unbinds_only=[norm_key], require_removal=has_unbind,
+            expected_stamp=expected_stamp, proposed=proposed)
     except ValueError as e:
         return {"success": False, "error": str(e)}
+    stale = _stale_or_none(write_result)
+    if stale is not None:
+        return stale
     reload_status = reload_hyprland()
     return {"success": True, "key": norm_key, "reload": reload_status,
             "reload_success": bool(reload_status.get("success", False))}
@@ -4141,12 +4824,14 @@ def _safe_read_regular_file(path: str):
         raise
 
 
-def _safe_atomic_write_file(path: str, content: str):
+def _safe_atomic_write_file(path: str, content: str, writer_lock=None,
+                            expected_stamp=None, proposed=None):
     """Write content to path atomically via a temp file in the same directory."""
     dir_name = os.path.dirname(path) or "."
     os.makedirs(dir_name, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=dir_name, prefix=".menu_", suffix=".jsonc.tmp")
     try:
+        temp_stat = os.fstat(fd)
         try:
             if os.path.exists(path):
                 mode = stat.S_IMODE(os.stat(path).st_mode)
@@ -4159,6 +4844,20 @@ def _safe_atomic_write_file(path: str, content: str):
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
+        try:
+            link_stat = os.lstat(tmp)
+        except OSError:
+            raise ValueError("temp write path disappeared; refusing to commit")
+        if (stat.S_ISLNK(link_stat.st_mode)
+                or (link_stat.st_dev, link_stat.st_ino)
+                != (temp_stat.st_dev, temp_stat.st_ino)):
+            raise ValueError("temp write path was replaced; refusing to commit")
+        if writer_lock is not None:
+            writer_lock.verify()
+        if expected_stamp is not None:
+            current_stamp = compute_file_stamp(path)
+            if not _stamp_matches(expected_stamp, current_stamp):
+                raise _StaleCommit(current_stamp, proposed)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -4170,71 +4869,135 @@ def _safe_atomic_write_file(path: str, content: str):
 
 
 def check_menu_entry():
-    """Return whether the launcher menu entry already exists.
+    """Return whether the launcher menu entry already exists, plus its stamp.
 
     Always returns JSON: any read/parse problem answers
     `{exists: False, success: False, message/error}` instead of raising
     (an exception here used to leave stdout empty and the QML silently
-    skipped the first-run dialog).
+    skipped the first-run dialog). The stamp is what the panel sends back on
+    install/remove so a menu edited by another application is not replaced.
     """
+    stamp = compute_file_stamp(MENU_CONFIG_PATH)
     try:
         contents = _safe_read_regular_file(MENU_CONFIG_PATH)
         if contents is None:
-            return {"exists": False, "success": True}
+            return {"exists": False, "success": True, "stamp": stamp}
         data = _parse_menu_config(contents)
-        return {"exists": MENU_ENTRY_KEY in data, "success": True}
+        return {"exists": MENU_ENTRY_KEY in data, "success": True, "stamp": stamp}
     except Exception as e:  # noqa: BLE001 — every menu path must answer JSON
         res = _menu_refusal(e)
         res["exists"] = False
+        res["stamp"] = stamp
         return res
 
 
-def install_menu_entry():
+def _menu_write_refusal(stamp, proposed):
+    text = ("the launcher menu changed on disk since this panel loaded it; "
+            "nothing was written — review the new file and try again")
+    return {"success": False, "stale": True, "stamp": stamp,
+            "proposed": proposed, "message": text, "error": text}
+
+
+def install_menu_entry(expected_stamp=None):
     """Safely add the launcher menu entry without destroying existing entries.
 
     Fail closed: if the existing file cannot be parsed with confidence, or the
     write fails, nothing is written and a refusal is returned — the previous
     parse-error fallback (`data = {}`) rewrote the file with only this entry.
+    ``expected_stamp`` makes it a compare-and-swap under the writer lock.
     """
+    proposed = {"action": "install", "entry": dict(MENU_ENTRY_VALUE)}
     try:
-        contents = _safe_read_regular_file(MENU_CONFIG_PATH)
-        data = {} if contents is None else _parse_menu_config(contents)
-        if MENU_ENTRY_KEY in data:
-            return {"success": True, "message": "Menu entry already exists."}
-        data[MENU_ENTRY_KEY] = dict(MENU_ENTRY_VALUE)
-        out = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-        _safe_atomic_write_file(MENU_CONFIG_PATH, out)
-        return {"success": True, "message": "Added Keybindings Manager to launcher."}
+        directory = os.path.dirname(MENU_CONFIG_PATH) or "."
+        os.makedirs(directory, exist_ok=True)
+        with _exclusive_file_lock(MENU_CONFIG_PATH) as writer_lock:
+            stamp = compute_file_stamp(MENU_CONFIG_PATH)
+            if expected_stamp is not None and not _stamp_matches(expected_stamp, stamp):
+                return _menu_write_refusal(stamp, proposed)
+            contents = _safe_read_regular_file(MENU_CONFIG_PATH)
+            data = {} if contents is None else _parse_menu_config(contents)
+            if MENU_ENTRY_KEY in data:
+                return {"success": True, "message": "Menu entry already exists."}
+            data[MENU_ENTRY_KEY] = dict(MENU_ENTRY_VALUE)
+            out = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+            # Final CAS immediately before the commit: the parse above is quick,
+            # but another application may still have written in between.
+            final_stamp = compute_file_stamp(MENU_CONFIG_PATH)
+            if final_stamp.get("unstable"):
+                raise ValueError("the launcher menu changed while it was being "
+                                 "re-read; nothing was written")
+            if expected_stamp is not None and not _stamp_matches(expected_stamp, final_stamp):
+                return _menu_write_refusal(final_stamp, proposed)
+            try:
+                _safe_atomic_write_file(MENU_CONFIG_PATH, out,
+                                        writer_lock=writer_lock,
+                                        expected_stamp=expected_stamp,
+                                        proposed=proposed)
+            except _StaleCommit as exc:
+                return _menu_write_refusal(exc.stamp, proposed)
+            return {"success": True, "message": "Added Keybindings Manager to launcher.",
+                    "stamp": compute_file_stamp(MENU_CONFIG_PATH)}
     except Exception as e:  # noqa: BLE001 — every menu path must answer JSON
         return _menu_refusal(e)
 
 
-def remove_menu_entry():
+def remove_menu_entry(expected_stamp=None):
     """Safely remove the launcher menu entry if present.
 
     Fail closed like install: an unparseable file is refused, never rewritten.
+    ``expected_stamp`` makes the removal a compare-and-swap under the lock.
     """
+    proposed = {"action": "remove", "entry_key": MENU_ENTRY_KEY}
     try:
-        contents = _safe_read_regular_file(MENU_CONFIG_PATH)
-        if contents is None:
-            return {"success": True, "message": "Config file not found — nothing to remove."}
-        data = _parse_menu_config(contents)
-        if MENU_ENTRY_KEY not in data:
-            return {"success": True, "message": "Menu entry not present — nothing to remove."}
-        del data[MENU_ENTRY_KEY]
-        out = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-        _safe_atomic_write_file(MENU_CONFIG_PATH, out)
-        return {"success": True, "message": "Removed Keybindings Manager from launcher."}
+        directory = os.path.dirname(MENU_CONFIG_PATH) or "."
+        os.makedirs(directory, exist_ok=True)
+        with _exclusive_file_lock(MENU_CONFIG_PATH) as writer_lock:
+            stamp = compute_file_stamp(MENU_CONFIG_PATH)
+            if expected_stamp is not None and not _stamp_matches(expected_stamp, stamp):
+                return _menu_write_refusal(stamp, proposed)
+            contents = _safe_read_regular_file(MENU_CONFIG_PATH)
+            if contents is None:
+                return {"success": True,
+                        "message": "Config file not found — nothing to remove."}
+            data = _parse_menu_config(contents)
+            if MENU_ENTRY_KEY not in data:
+                return {"success": True,
+                        "message": "Menu entry not present — nothing to remove."}
+            del data[MENU_ENTRY_KEY]
+            out = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+            final_stamp = compute_file_stamp(MENU_CONFIG_PATH)
+            if final_stamp.get("unstable"):
+                raise ValueError("the launcher menu changed while it was being "
+                                 "re-read; nothing was written")
+            if expected_stamp is not None and not _stamp_matches(expected_stamp, final_stamp):
+                return _menu_write_refusal(final_stamp, proposed)
+            try:
+                _safe_atomic_write_file(MENU_CONFIG_PATH, out,
+                                        writer_lock=writer_lock,
+                                        expected_stamp=expected_stamp,
+                                        proposed=proposed)
+            except _StaleCommit as exc:
+                return _menu_write_refusal(exc.stamp, proposed)
+            return {"success": True, "message": "Removed Keybindings Manager from launcher.",
+                    "stamp": compute_file_stamp(MENU_CONFIG_PATH)}
     except Exception as e:  # noqa: BLE001 — every menu path must answer JSON
         return _menu_refusal(e)
 
 
+_SET_PAYLOAD_KEYS = {"key", "description", "command", "action", "old_key",
+                     "old_description", "old_command", "old_action",
+                     "keep_disabled", "expected_stamp"}
 PAYLOAD_KEYS = {
-    "set": {"key", "description", "command", "action", "old_key",
-            "old_description", "old_command", "old_action", "keep_disabled"},
-    "reset": {"key", "default_key", "description", "action"},
-    "disable": {"key", "description", "action"},
-    "enable": {"key"},
+    # A normal save never carries consent. ``override`` is the dedicated verb
+    # the dialog invokes only after showing the conflict; it has the same fields
+    # but is structurally separate from ``set``.
+    "set": set(_SET_PAYLOAD_KEYS),
+    "override": set(_SET_PAYLOAD_KEYS),
+    "reset": {"key", "default_key", "description", "action", "expected_stamp"},
+    "disable": {"key", "description", "action", "expected_stamp"},
+    "enable": {"key", "expected_stamp"},
+    "menu-install": {"expected_stamp"},
+    "menu-remove": {"expected_stamp"},
 }
 
 
@@ -4322,6 +5085,48 @@ def _payload_flag(payload, name: str) -> bool:
     raise ValueError(f"{name} must be a boolean")
 
 
+def _payload_stamp(payload):
+    """Return the snapshot stamp carried by a write payload, or None.
+
+    In-process callers may omit it (the API stays usable in tests), but every
+    CLI config-write verb goes through ``_payload_stamp_required``.
+    """
+    value = payload.get("expected_stamp")
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("expected_stamp must be an object")
+    return value
+
+
+def _payload_stamp_required(payload, verb: str):
+    """Every CLI config write must be a compare-and-swap.
+
+    The panel always sends the stamp it loaded. Manual CLI use reads the current
+    stamp from ``list``/``menu-check`` and pipes it back; there is no unstamped
+    config-write command because that would bypass the stale-write guard.
+    """
+    stamp = _payload_stamp(payload)
+    if stamp is None:
+        raise ValueError(
+            "expected_stamp is required for %s: read the current snapshot with "
+            "list/menu-check and send it back; unstamped config writes are refused"
+            % verb)
+    return stamp
+
+
+def _menu_payload(verb: str) -> dict:
+    """The menu verbs read one stamped JSON payload from stdin."""
+    if sys.stdin is None:
+        raise ValueError("no payload on stdin: pass a JSON object as one line")
+    if hasattr(sys.stdin, "isatty") and sys.stdin.isatty():
+        raise ValueError("no payload on stdin: pass a JSON object as one line")
+    payload, error = _read_payload()
+    if payload is None:
+        raise ValueError(error or "no payload on stdin")
+    _check_payload_keys(payload, verb)
+    return payload
+
 
 def main():
     if len(sys.argv) < 2:
@@ -4333,7 +5138,7 @@ def main():
     if cmd == "list":
         print(json.dumps(build_complete_model()))
 
-    elif cmd in ("set", "reset", "disable", "enable"):
+    elif cmd in ("set", "override", "reset", "disable", "enable"):
         # Binding text can carry credentials, and argv is world-readable in
         # /proc. The panel and the CLI hand the write verbs ONE JSON object on
         # stdin; argv is refused outright so no caller can regress into it.
@@ -4353,31 +5158,48 @@ def main():
             key = _payload_text(payload, "key", MAX_KEY_LEN, required=True)
             if not key.strip():
                 raise ValueError("key is required")
-            if cmd == "set":
+            if cmd in ("set", "override"):
+                # Validate the user-visible fields first (missing command keeps
+                # its specific refusal), then require the snapshot stamp.
+                description = _payload_text(payload, "description", MAX_TEXT_LEN)
+                command = _payload_text(payload, "command", MAX_CMD_LEN,
+                                        required=True)
+                action = _payload_text(payload, "action", MAX_CMD_LEN)
+                old_key = _payload_text(payload, "old_key", MAX_CMD_LEN)
+                old_description = _payload_text(payload, "old_description",
+                                                MAX_CMD_LEN)
+                old_command = _payload_text(payload, "old_command", MAX_CMD_LEN)
+                old_action = _payload_text(payload, "old_action", MAX_CMD_LEN)
+                keep_disabled = _payload_flag(payload, "keep_disabled")
+                expected_stamp = _payload_stamp_required(payload, cmd)
                 res = set_keybinding(
-                    key,
-                    _payload_text(payload, "description", MAX_TEXT_LEN),
-                    _payload_text(payload, "command", MAX_CMD_LEN, required=True),
-                    _payload_text(payload, "action", MAX_CMD_LEN),
-                    _payload_text(payload, "old_key", MAX_CMD_LEN),
-                    old_description=_payload_text(
-                        payload, "old_description", MAX_CMD_LEN),
-                    old_command=_payload_text(payload, "old_command", MAX_CMD_LEN),
-                    old_action=_payload_text(payload, "old_action", MAX_CMD_LEN),
-                    keep_disabled=_payload_flag(payload, "keep_disabled"))
+                    key, description, command, action, old_key,
+                    old_description=old_description,
+                    old_command=old_command,
+                    old_action=old_action,
+                    keep_disabled=keep_disabled,
+                    # Consent comes from the dedicated verb, never from a field
+                    # in the generic set payload.
+                    confirm_override=(cmd == "override"),
+                    expected_stamp=expected_stamp)
             elif cmd == "reset":
+                default_key = _payload_text(payload, "default_key", MAX_CMD_LEN)
+                description = _payload_text(payload, "description", MAX_CMD_LEN)
+                action = _payload_text(payload, "action", MAX_CMD_LEN)
+                expected_stamp = _payload_stamp_required(payload, cmd)
                 res = reset_keybinding(
-                    key,
-                    _payload_text(payload, "default_key", MAX_CMD_LEN),
-                    description=_payload_text(payload, "description", MAX_CMD_LEN),
-                    action=_payload_text(payload, "action", MAX_CMD_LEN))
+                    key, default_key, description=description, action=action,
+                    expected_stamp=expected_stamp)
             elif cmd == "disable":
+                description = _payload_text(payload, "description", MAX_CMD_LEN)
+                action = _payload_text(payload, "action", MAX_CMD_LEN)
+                expected_stamp = _payload_stamp_required(payload, cmd)
                 res = disable_keybinding(
-                    key,
-                    description=_payload_text(payload, "description", MAX_CMD_LEN),
-                    action=_payload_text(payload, "action", MAX_CMD_LEN))
+                    key, description=description, action=action,
+                    expected_stamp=expected_stamp)
             else:
-                res = enable_keybinding(key)
+                expected_stamp = _payload_stamp_required(payload, cmd)
+                res = enable_keybinding(key, expected_stamp=expected_stamp)
         except Exception as e:  # noqa: BLE001 — always emit JSON for the UI
             res = {"success": False, "error": str(e)}
         print(json.dumps(res))
@@ -4395,11 +5217,21 @@ def main():
         print(json.dumps(res))
 
     elif cmd == "menu-install":
-        res = install_menu_entry()
+        try:
+            payload = _menu_payload("menu-install")
+            res = install_menu_entry(
+                expected_stamp=_payload_stamp_required(payload, cmd))
+        except Exception as e:  # noqa: BLE001 — always emit JSON for the UI
+            res = _menu_refusal(e)
         print(json.dumps(res))
 
     elif cmd == "menu-remove":
-        res = remove_menu_entry()
+        try:
+            payload = _menu_payload("menu-remove")
+            res = remove_menu_entry(
+                expected_stamp=_payload_stamp_required(payload, cmd))
+        except Exception as e:  # noqa: BLE001 — always emit JSON for the UI
+            res = _menu_refusal(e)
         print(json.dumps(res))
 
     elif cmd == "apps":
