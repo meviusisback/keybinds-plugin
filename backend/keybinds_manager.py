@@ -4376,22 +4376,33 @@ def recover_from_backup(expected_stamp=None):
                              str(exc).replace("refusing to write: ", "", 1)}
 
         def _put_back_previous():
-            """Best-effort restore of the bytes present before this attempt."""
+            """Restore the bytes present before this attempt, under the CAS.
+
+            The rollback must not opt out of the compare-and-swap: if an
+            external writer changed the file after we read ``current_stamp``,
+            reporting stale is the correct outcome, not overwriting their newer
+            bytes with our pre-attempt snapshot.
+            """
             if exists:
                 _atomic_write_bindings_file(
                     resolved_path, current_content, target_dir, True,
-                    writer_lock=writer_lock, expected_stamp=None,
+                    writer_lock=writer_lock, expected_stamp=current_stamp,
                     proposed=proposed)
             else:
+                actual_stamp = compute_file_stamp(resolved_path)
+                if not _stamp_matches(current_stamp, actual_stamp):
+                    raise _StaleCommit(actual_stamp, proposed)
                 try:
                     os.unlink(resolved_path)
                 except FileNotFoundError:
                     pass
 
         try:
+            # The read stamp, not the caller's (possibly absent) copy, is the
+            # authoritative CAS token for both the attempt and any rollback.
             _atomic_write_bindings_file(
                 resolved_path, backup_content, target_dir, exists,
-                writer_lock=writer_lock, expected_stamp=expected_stamp,
+                writer_lock=writer_lock, expected_stamp=current_stamp,
                 proposed=proposed)
         except _StaleCommit as exc:
             # The CAS refused before the replace, so the file (and the external
@@ -4400,6 +4411,10 @@ def recover_from_backup(expected_stamp=None):
         except BaseException as exc:
             try:
                 _put_back_previous()
+            except _StaleCommit as rollback_stale:
+                # Someone wrote after our read: restoring the old snapshot would
+                # lose their update, so report stale and leave their bytes.
+                return _stale_result(rollback_stale.stamp, proposed)
             except BaseException as rollback_exc:
                 raise ValueError(
                     "recovery failed and the previous file could not be "

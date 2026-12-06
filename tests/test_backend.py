@@ -3834,22 +3834,55 @@ class TestHancoreRoundTwo(unittest.TestCase):
         real_atomic = keybinds_manager._atomic_write_bindings_file
         calls = {"n": 0}
 
-        def _fails_after_touching(path, content, target_dir, exists, **kwargs):
+        def _fails_without_touching(path, content, target_dir, exists, **kwargs):
             calls["n"] += 1
             if calls["n"] == 1:
-                # Simulate an attempt that somehow reached the target before it
-                # reported failure; recovery must put the previous bytes back.
-                self._write(path, "-- half applied\n")
+                # The atomic writer failed before it replaced anything. The
+                # rollback still runs (under the CAS) and restores these bytes.
                 raise OSError("simulated write failure")
             return real_atomic(path, content, target_dir, exists, **kwargs)
 
         with mock.patch.object(keybinds_manager, "_atomic_write_bindings_file",
-                               side_effect=_fails_after_touching):
+                               side_effect=_fails_without_touching):
             res = keybinds_manager.recover_from_backup(
                 expected_stamp=keybinds_manager.compute_file_stamp(self.path))
         self.assertFalse(res["success"], res)
         self.assertIn("previous file was restored", res["error"])
+        self.assertEqual(calls["n"], 2, "the rollback must have been attempted")
         self.assertEqual(self._read(self.path), original)
+        self.assertEqual(self._read(self.backup), backup)
+        self.assertEqual(self.reload_calls, [])
+
+    def test_rollback_reports_stale_when_an_external_write_wins(self):
+        # The rollback restores the pre-attempt snapshot; it must not bypass the
+        # CAS and overwrite bytes another writer saved in the meantime.
+        original = 'o.bind("SUPER + A", "A", "a")\n'
+        backup = 'o.bind("SUPER + OLD", "Old", "old")\n'
+        external = original + 'o.bind("SUPER + B", "External", "b")\n'
+        self._write(self.path, original)
+        self._write(self.backup, backup)
+        real_atomic = keybinds_manager._atomic_write_bindings_file
+        calls = {"n": 0}
+
+        def _external_then_fail(path, content, target_dir, exists, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # The recovery attempt fails after a non-cooperating writer has
+                # replaced the file. The rollback must see the new stamp.
+                self._write(path, external)
+                raise OSError("simulated write failure")
+            return real_atomic(path, content, target_dir, exists, **kwargs)
+
+        with mock.patch.object(keybinds_manager, "_atomic_write_bindings_file",
+                               side_effect=_external_then_fail):
+            res = keybinds_manager.recover_from_backup(
+                expected_stamp=keybinds_manager.compute_file_stamp(self.path))
+        self.assertFalse(res["success"], res)
+        self.assertTrue(res["stale"], res)
+        self.assertEqual(res["stamp"]["sha256"],
+                         keybinds_manager.compute_file_stamp(self.path)["sha256"])
+        self.assertEqual(self._read(self.path), external,
+                         "the rollback overwrote the external writer's bytes")
         self.assertEqual(self._read(self.backup), backup)
         self.assertEqual(self.reload_calls, [])
 
