@@ -22,12 +22,53 @@ import keybinds_manager
 # inside a throwaway HOME and point tempfile at a directory inside it, so every
 # fixture satisfies the real containment guard instead of the guard being
 # weakened for tests.
+_REAL_HOME = os.path.expanduser("~")
 _TEST_SANDBOX = tempfile.TemporaryDirectory(prefix="keybinds-tests-")
 os.environ["HOME"] = _TEST_SANDBOX.name
 _TEST_TMP = os.path.join(_TEST_SANDBOX.name, "tmp")
 os.makedirs(_TEST_TMP, exist_ok=True)
 tempfile.tempdir = _TEST_TMP
 atexit.register(_TEST_SANDBOX.cleanup)
+
+
+def _install_trusted_test_luac():
+    """Give the suite a compiler the security resolver accepts.
+
+    The compile gate is mandatory now, so write tests need a trusted luac. Some
+    hosts have luac in a directory owned by a third party (the security sandbox's
+    /usr/bin is owned by nobody); the production resolver rightly refuses that,
+    so copy the real binary into a user-owned directory under the real HOME and
+    put that first on PATH for tests only.
+    """
+    if keybinds_manager._trusted_binary("luac"):
+        return
+    real = next((shutil.which(n) for n in keybinds_manager.LUAC_NAMES
+                 if shutil.which(n)), "")
+    if not real:
+        return
+    repo_root = str(pathlib.Path(__file__).resolve().parent.parent)
+    for base in (_REAL_HOME, repo_root):
+        if not base or not os.path.isdir(base):
+            continue
+        try:
+            bin_dir = tempfile.mkdtemp(prefix="keybinds-test-bin-", dir=base)
+        except OSError:
+            continue
+        target = os.path.join(bin_dir, "luac")
+        try:
+            shutil.copyfile(real, target)
+            os.chmod(target, 0o755)
+        except OSError:
+            shutil.rmtree(bin_dir, ignore_errors=True)
+            continue
+        if keybinds_manager._binary_is_trusted(target):
+            os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+            atexit.register(lambda: shutil.rmtree(bin_dir, ignore_errors=True))
+            return
+        shutil.rmtree(bin_dir, ignore_errors=True)
+
+
+_install_trusted_test_luac()
 
 
 class TestKeybindsBackend(unittest.TestCase):
@@ -1671,6 +1712,26 @@ class TestSecurityRegressions(unittest.TestCase):
         finally:
             self._unstub_set_keybinding()
 
+    def test_an_unavailable_compile_check_refuses_a_plain_write(self):
+        # A check that cannot be performed is not a pass: no trusted luac must
+        # refuse the write, not skip the gate. This keeps the old fail-open
+        # (invalid Lua committed on a host whose /usr/bin is not trusted) closed.
+        self._stub_set_keybinding()
+        orig = keybinds_manager._trusted_binary
+        keybinds_manager._trusted_binary = lambda name: ""
+        try:
+            self._write('o.bind("SUPER + W", "Close", "x")\n')
+            before = self._read()
+            res = keybinds_manager.set_keybinding(
+                "SUPER + Y", "d", "plain-command")
+        finally:
+            keybinds_manager._trusted_binary = orig
+            self._unstub_set_keybinding()
+        self.assertFalse(res["success"], res)
+        self.assertIn("compiler", res["error"])
+        self.assertNotIn("SUPER + Y", self._read())
+        self.assertEqual(self._read(), before)
+
     def test_a_quote_leading_description_is_replaced_not_duplicated(self):
         self._stub_set_keybinding()
         try:
@@ -2199,15 +2260,11 @@ class TestRoundThirteenRegressions(TestRoundTwelveRegressions):
         self.assertIn("Other thing", descriptions)
 
     def test_an_existing_function_row_does_not_block_an_unrelated_save(self):
-        # The no-luac refusal compared the WHOLE rendered file, so one hand-written
-        # function row blocked every later edit and blamed the row being saved.
+        # With a trusted compiler, a valid hand-written function row must not
+        # block every later edit. (Without a compiler, every write is now
+        # refused, which is a separate test.)
         self._write('o.bind("SUPER + F6", "Existing", function() return 1 end)\n')
-        orig = keybinds_manager._trusted_binary
-        keybinds_manager._trusted_binary = lambda name: ""
-        try:
-            res = keybinds_manager.set_keybinding("SUPER + F7", "Unrelated", "plain-cmd")
-        finally:
-            keybinds_manager._trusted_binary = orig
+        res = keybinds_manager.set_keybinding("SUPER + F7", "Unrelated", "plain-cmd")
         self.assertTrue(res["success"], res)
         self.assertIn("plain-cmd", self._read())
 

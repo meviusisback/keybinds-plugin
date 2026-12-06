@@ -3158,18 +3158,16 @@ def _written_bind_identity(entry):
 LUAC_NAMES = ("luac", "luac5.4", "luac5.3", "luac4")
 
 
-def _lua_compile_error(text: str) -> str:
+def _lua_compile_error(text: str, luac: str = "") -> str:
     """First line of the Lua compiler's complaint about ``text``, or "".
 
     ``luac -p`` only parses (no execution), so the ``hl``/``o`` helpers being
-    runtime globals is fine. No compiler installed -> "" (the shape checks above
-    are all there is, which is why they stay).
+    runtime globals is fine. With no trusted compiler this returns ""; the
+    fail-closed refusal for that case lives in ``_assert_lua_compiles`` so every
+    write (not just a function row) is refused rather than silently unchecked.
     """
-    luac = next((p for p in (_trusted_binary(n) for n in LUAC_NAMES) if p), "")
+    luac = luac or next((p for p in (_trusted_binary(n) for n in LUAC_NAMES) if p), "")
     if not luac:
-        # Nothing to compare against here: the "no compiler" refusal lives in
-        # _assert_lua_compiles, which knows the ORIGINAL text and can therefore
-        # blame only the edit (an existing function row must not block every save).
         return ""
     if not text.strip():
         return ""
@@ -3286,23 +3284,21 @@ def _assert_lua_compiles(text: str, original: str = "") -> None:
     plugin has always preserved such bytes verbatim), but a file that compiled
     before must still compile - otherwise one bad save makes Hyprland drop every
     user override in it.
+
+    The compile check is mandatory. If no trusted ``luac`` can be resolved or
+    run, the result is unverifiable and MUST be refused: an unperformed check is
+    not a pass. (The shape checks are a token stack, not a parser, so they cannot
+    substitute for it.)
     """
-    # A function body is the one action the shape checks cannot prove (they are a
-    # token stack, not a parser). With no trusted compiler, refuse to ADD one
-    # rather than write a bindings.lua Hyprland drops entirely and report "saved";
-    # a file that already had one stays editable, so the row can still be fixed.
-    if not any(_trusted_binary(n) for n in LUAC_NAMES):
-        # COUNT, not presence: a file that already holds one function literal used
-        # to whitelist every later one, which is exactly the case this gate exists
-        # for (a compiler-less host writing a bindings.lua Hyprland will drop).
-        if _function_token_count(text) > _function_token_count(original):
-            raise ValueError(
-                "this action is a Lua function and no Lua compiler (luac) was found "
-                "to validate it; install lua or use a dispatcher form")
-    error = _lua_compile_error(text)
+    luac = next((p for p in (_trusted_binary(n) for n in LUAC_NAMES) if p), "")
+    if not luac:
+        raise ValueError(
+            "refusing to write: no trusted Lua compiler (luac) was found to "
+            "validate the result; install lua or use a dispatcher form")
+    error = _lua_compile_error(text, luac=luac)
     if not error:
         return
-    if _lua_compile_error(original):
+    if _lua_compile_error(original, luac=luac):
         return  # already broken before us; do not make the user unable to fix it
     raise ValueError(
         "refusing to write: the resulting bindings.lua would not compile ("
