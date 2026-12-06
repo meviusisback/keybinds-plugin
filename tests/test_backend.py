@@ -3281,13 +3281,15 @@ class TestRoundTwentyArgvAndOutputBounds(unittest.TestCase):
         self.assertFalse(res["success"])
         self.assertIn("more configuration errors", res["config_errors"])
 
-    def test_an_unreapable_compiler_is_not_blamed_for_the_edit(self):
+    def test_an_unreapable_compiler_refuses_instead_of_passing(self):
+        # A compiler we could start but not reap produced no verdict. That used
+        # to read as "" (a pass), letting an unchecked file be committed.
         with mock.patch.object(keybinds_manager, "_trusted_binary",
                                return_value="/usr/bin/luac"), \
                 mock.patch.object(keybinds_manager, "_run_in_own_group",
                                   return_value=(None, "", "")):
-            self.assertEqual(
-                keybinds_manager._lua_compile_error("o.bind('A', 'b', 'c')"), "")
+            with self.assertRaises(keybinds_manager._CompileUnavailable):
+                keybinds_manager._lua_compile_error("o.bind('A', 'b', 'c')")
 
     # -- QML side ----------------------------------------------------------
 
@@ -3697,6 +3699,273 @@ class TestHancoreSnapshotAndConsent(unittest.TestCase):
         self.assertIn("overrideConflict === true ? overrideProc : setProc", panel)
         self.assertIn("root.startWorker(overrideProc", panel)
         self.assertIn("overrideConflictDialog.opened = true", panel)
+
+
+class TestHancoreRoundTwo(unittest.TestCase):
+    """Marketplace HANCORE round two (#17175): no unchecked write/reload, an
+    explicit recovery that rolls back, conflict re-arm on stamp refresh, and a
+    backup preserved by a refused final check."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._saved_home = os.environ.get("HOME")
+        os.environ["HOME"] = self._tmp.name
+        os.makedirs(os.path.join(self._tmp.name, ".config", "hypr"), exist_ok=True)
+        self.path = os.path.join(self._tmp.name, ".config", "hypr", "bindings.lua")
+        self.backup = self.path + ".bak"
+        self._saved = {
+            "UBP": keybinds_manager.USER_BINDINGS_PATH,
+            "defaults": keybinds_manager.parse_default_bindings,
+            "reload": keybinds_manager.reload_hyprland,
+        }
+        keybinds_manager.USER_BINDINGS_PATH = self.path
+        keybinds_manager.parse_default_bindings = lambda: []
+        self.reload_calls = []
+        keybinds_manager.reload_hyprland = lambda: (
+            self.reload_calls.append(True) or
+            {"success": True, "reload_output": "", "config_errors": ""})
+
+    def tearDown(self):
+        keybinds_manager.USER_BINDINGS_PATH = self._saved["UBP"]
+        keybinds_manager.parse_default_bindings = self._saved["defaults"]
+        keybinds_manager.reload_hyprland = self._saved["reload"]
+        if self._saved_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._saved_home
+        self._tmp.cleanup()
+
+    def _write(self, path, content):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    def _read(self, path):
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    # -- (a) the compile check is mandatory, including on reload -----------
+
+    def test_no_trusted_luac_refuses_the_save_and_never_reloads(self):
+        original = 'o.bind("SUPER + A", "A", "a")\n'
+        self._write(self.path, original)
+        saved_lookup = keybinds_manager._trusted_binary
+
+        def _no_luac(name):
+            if name in keybinds_manager.LUAC_NAMES:
+                return ""
+            return saved_lookup(name)
+
+        keybinds_manager._trusted_binary = _no_luac
+        try:
+            # The check itself must say "unavailable", not silently return "".
+            with self.assertRaises(keybinds_manager._CompileUnavailable):
+                keybinds_manager._lua_compile_error('o.bind("SUPER + B", "B", "b")')
+            res = keybinds_manager.set_keybinding(
+                "SUPER + B", "B", "b")
+        finally:
+            keybinds_manager._trusted_binary = saved_lookup
+        self.assertFalse(res["success"], res)
+        self.assertIn("compiler", res["error"].lower())
+        self.assertEqual(self._read(self.path), original)
+        self.assertEqual(self.reload_calls, [], "a refused save must not reload")
+        self.assertFalse(os.path.exists(self.backup),
+                         "a refused save must not create or displace a backup")
+
+    def test_reload_refuses_when_the_compile_check_cannot_run(self):
+        self._write(self.path, 'o.bind("SUPER + A", "A", "a")\n')
+        saved_lookup = keybinds_manager._trusted_binary
+
+        def _no_luac(name):
+            if name in keybinds_manager.LUAC_NAMES:
+                return ""
+            return saved_lookup(name)
+
+        keybinds_manager._trusted_binary = _no_luac
+        try:
+            with mock.patch.object(keybinds_manager, "_hyprctl",
+                                   return_value="/usr/bin/hyprctl"), \
+                    mock.patch.object(keybinds_manager, "_run_in_own_group",
+                                      side_effect=AssertionError("reload ran")):
+                # setUp stubs the reload for the write verbs; use the real one.
+                res = self._saved["reload"]()
+        finally:
+            keybinds_manager._trusted_binary = saved_lookup
+        self.assertFalse(res["success"], res)
+        self.assertIn("compiler", res["config_errors"].lower())
+        self.assertEqual(self._read(self.path),
+                         'o.bind("SUPER + A", "A", "a")\n')
+
+    def test_an_unreapable_compiler_refuses_the_write(self):
+        original = 'o.bind("SUPER + A", "A", "a")\n'
+        self._write(self.path, original)
+        with mock.patch.object(keybinds_manager, "_trusted_binary",
+                               return_value="/usr/bin/luac"), \
+                mock.patch.object(keybinds_manager, "_run_in_own_group",
+                                  return_value=(None, "", "")):
+            res = keybinds_manager.set_keybinding("SUPER + B", "B", "b")
+        self.assertFalse(res["success"], res)
+        self.assertIn("compile check could not run", res["error"])
+        self.assertEqual(self._read(self.path), original)
+        self.assertEqual(self.reload_calls, [])
+
+    # -- (a) explicit recovery with rollback ------------------------------
+
+    def test_recovery_success_uses_the_backup_and_leaves_it_intact(self):
+        self._write(self.path, 'o.bind("SUPER + A", "A", "a")\n')
+        self._write(self.backup, 'o.bind("SUPER + OLD", "Old", "old")\n')
+        before = os.stat(self.backup)
+        res = keybinds_manager.recover_from_backup(
+            expected_stamp=keybinds_manager.compute_file_stamp(self.path))
+        self.assertTrue(res["success"], res)
+        self.assertEqual(self._read(self.path),
+                         'o.bind("SUPER + OLD", "Old", "old")\n')
+        self.assertEqual(self._read(self.backup),
+                         'o.bind("SUPER + OLD", "Old", "old")\n')
+        after = os.stat(self.backup)
+        self.assertEqual((before.st_ino, before.st_mtime_ns),
+                         (after.st_ino, after.st_mtime_ns))
+        self.assertEqual(len(self.reload_calls), 1)
+
+    def test_a_failed_recovery_rolls_back_and_keeps_the_previous_backup(self):
+        original = 'o.bind("SUPER + A", "A", "a")\n'
+        backup = 'o.bind("SUPER + OLD", "Old", "old")\n'
+        self._write(self.path, original)
+        self._write(self.backup, backup)
+        real_atomic = keybinds_manager._atomic_write_bindings_file
+        calls = {"n": 0}
+
+        def _fails_after_touching(path, content, target_dir, exists, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Simulate an attempt that somehow reached the target before it
+                # reported failure; recovery must put the previous bytes back.
+                self._write(path, "-- half applied\n")
+                raise OSError("simulated write failure")
+            return real_atomic(path, content, target_dir, exists, **kwargs)
+
+        with mock.patch.object(keybinds_manager, "_atomic_write_bindings_file",
+                               side_effect=_fails_after_touching):
+            res = keybinds_manager.recover_from_backup(
+                expected_stamp=keybinds_manager.compute_file_stamp(self.path))
+        self.assertFalse(res["success"], res)
+        self.assertIn("previous file was restored", res["error"])
+        self.assertEqual(self._read(self.path), original)
+        self.assertEqual(self._read(self.backup), backup)
+        self.assertEqual(self.reload_calls, [])
+
+    def test_recovery_refuses_a_backup_that_does_not_compile(self):
+        original = 'o.bind("SUPER + A", "A", "a")\n'
+        self._write(self.path, original)
+        self._write(self.backup, "this is not lua (\n")
+        res = keybinds_manager.recover_from_backup(
+            expected_stamp=keybinds_manager.compute_file_stamp(self.path))
+        self.assertFalse(res["success"], res)
+        self.assertIn("refusing to recover", res["error"])
+        self.assertEqual(self._read(self.path), original)
+        self.assertEqual(self._read(self.backup), "this is not lua (\n")
+
+    def test_recovery_is_stamped_and_refuses_an_old_snapshot(self):
+        original = 'o.bind("SUPER + A", "A", "a")\n'
+        self._write(self.path, original)
+        self._write(self.backup, 'o.bind("SUPER + OLD", "Old", "old")\n')
+        stale = keybinds_manager.compute_file_stamp(self.path)
+        self._write(self.path, original + 'o.bind("SUPER + B", "B", "b")\n')
+        res = keybinds_manager.recover_from_backup(expected_stamp=stale)
+        self.assertFalse(res["success"], res)
+        self.assertTrue(res["stale"], res)
+        self.assertIn("SUPER + B", self._read(self.path))
+        self.assertEqual(self._read(self.backup),
+                         'o.bind("SUPER + OLD", "Old", "old")\n')
+
+    # -- (c) a refused final check must not displace the prior backup -------
+
+    def test_refused_final_stale_check_keeps_the_previous_backup(self):
+        original = 'o.bind("SUPER + A", "A", "a")\n'
+        external = (original + 'o.bind("SUPER + B", "External", "b")\n')
+        previous_backup = "-- PREVIOUS KNOWN-GOOD BACKUP\n"
+        self._write(self.path, original)
+        self._write(self.backup, previous_backup)
+        stamp = keybinds_manager.compute_file_stamp(self.path)
+        real_atomic = keybinds_manager._atomic_write_bindings_file
+
+        def _external_write_before_commit(path, content, target_dir, exists,
+                                          **kwargs):
+            # The outer final CAS already passed; a non-cooperating writer lands
+            # in the remaining window, so the atomic writer's own check refuses.
+            self._write(path, external)
+            return real_atomic(path, content, target_dir, exists, **kwargs)
+
+        with mock.patch.object(keybinds_manager, "_atomic_write_bindings_file",
+                               side_effect=_external_write_before_commit):
+            res = keybinds_manager.set_keybinding(
+                "SUPER + C", "Mine", "mine", expected_stamp=stamp)
+        self.assertFalse(res["success"], res)
+        self.assertTrue(res["stale"], res)
+        self.assertEqual(self._read(self.path), external)
+        self.assertEqual(self._read(self.backup), previous_backup,
+                         "a refused save displaced the previous recovery backup")
+        self.assertEqual(self.reload_calls, [])
+
+    # -- (b) the conflict dialog is re-armed when the stamp moves ----------
+
+    def test_panel_reloads_conflicts_and_rearms_on_stamp_refresh(self):
+        panel = (pathlib.Path(__file__).parent.parent
+                 / "KeybindsPanel.qml").read_text(encoding="utf-8")
+        stale_start = panel.index("if (parsed.stale === true)")
+        stale_end = panel.index("if (parsed.occupied === true)", stale_start)
+        stale = panel[stale_start:stale_end]
+        # The stamp update, confirmation invalidation and conflict-model reload
+        # happen in the same branch...
+        self.assertIn("root.modelData.bindings_stamp = parsed.stamp", stale)
+        self.assertIn("root.invalidateConflictConfirmation()", stale)
+        self.assertIn("root.loadData()", stale)
+        # ...and the old answer is never replayed: the re-check uses the plain
+        # set verb, so a fresh conflict dialog (and a second confirm) is needed.
+        self.assertIn("root.rebasePendingWrite", stale)
+        self.assertIn("root.startWorker(setProc", stale)
+        self.assertNotIn("overrideProc", stale)
+        self.assertIn("root.staleRebaseTried = true", stale)
+
+        resend_start = panel.index("function resendWithConsent()")
+        resend_end = panel.index("function occupiedMessage", resend_start)
+        resend = panel[resend_start:resend_end]
+        self.assertIn("stampKey(root.pendingWriteStamp)", resend)
+        self.assertIn("invalidateConflictConfirmation()", resend)
+        self.assertIn("root.startWorker(setProc", resend)
+        self.assertIn("root.startWorker(overrideProc", resend)
+
+        occupied_start = panel.index("if (parsed.occupied === true)")
+        occupied_end = panel.index("if (parsed.success === false)", occupied_start)
+        occupied = panel[occupied_start:occupied_end]
+        self.assertIn("root.staleRebaseTried = false", occupied,
+                      "a fresh conflict must re-arm the one-rebase guard")
+
+    def test_recover_is_a_dedicated_stamped_cli_verb(self):
+        self._write(self.path, 'o.bind("SUPER + A", "A", "a")\n')
+        self._write(self.backup, 'o.bind("SUPER + OLD", "Old", "old")\n')
+        # No stamp: refused exactly like every other config write.
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["keybinds_manager.py", "recover"]), \
+                mock.patch.object(sys, "stdin",
+                                  io.StringIO(json.dumps({}) + "\n")), \
+                mock.patch.object(sys, "stdout", out):
+            with self.assertRaises(SystemExit) as caught:
+                keybinds_manager.main()
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIn("expected_stamp is required", out.getvalue())
+        self.assertEqual(self._read(self.path),
+                         'o.bind("SUPER + A", "A", "a")\n')
+
+        out = io.StringIO()
+        payload = {"expected_stamp": keybinds_manager.compute_file_stamp(self.path)}
+        with mock.patch.object(sys, "argv", ["keybinds_manager.py", "recover"]), \
+                mock.patch.object(sys, "stdin",
+                                  io.StringIO(json.dumps(payload) + "\n")), \
+                mock.patch.object(sys, "stdout", out):
+            keybinds_manager.main()
+        self.assertTrue(json.loads(out.getvalue())["success"], out.getvalue())
+        self.assertEqual(self._read(self.path),
+                         'o.bind("SUPER + OLD", "Old", "old")\n')
 
 
 def _naive_non_atomic_write(path, content, target_dir, exists, writer_lock=None,

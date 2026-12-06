@@ -45,6 +45,10 @@ Item {
   // be re-sent with the user's explicit override consent, and a stale answer can
   // immediately rebase onto the stamp the backend just read.
   property string pendingWritePayload: ""
+  // The stamp the pending payload was built against. A confirmation given for
+  // this snapshot can never authorise a write against a newer one.
+  property var pendingWriteStamp: null
+  property bool staleRebaseTried: false
   property var pendingOccupied: null
   property var menuStamp: null
   property string menuCheckThenWrite: ""
@@ -166,6 +170,31 @@ Item {
     root.startWorker(listProc, 15000)
   }
 
+  function stampKey(stamp) {
+    if (!stamp) return ""
+    try { return JSON.stringify(stamp) } catch (e) { return "" }
+  }
+
+  // Rebuild the pending payload against the snapshot the backend just read.
+  // The re-send below always uses the PLAIN set verb: the user's earlier
+  // override answer belonged to the old file and must not be replayed.
+  function rebasePendingWrite(stamp) {
+    if (!root.pendingWritePayload) return false
+    var payload = null
+    try { payload = JSON.parse(root.pendingWritePayload) } catch (e) { return false }
+    if (!payload) return false
+    payload.expected_stamp = stamp
+    root.pendingWritePayload = JSON.stringify(payload)
+    root.pendingWriteStamp = stamp
+    return true
+  }
+
+  // Drop the open conflict question without acting on its answer.
+  function invalidateConflictConfirmation() {
+    overrideConflictDialog.opened = false
+    root.pendingOccupied = null
+  }
+
   function saveKeybinding(key, desc, cmd, action, oldKey, overrideConflict, oldDesc, oldCmd, oldAction) {
     var payload = {
       key: key,
@@ -187,6 +216,8 @@ Item {
       keep_disabled: !!(editDialog.itemData && editDialog.itemData.status === "disabled")
     }
     root.pendingWritePayload = JSON.stringify(payload)
+    root.pendingWriteStamp = payload.expected_stamp
+    root.staleRebaseTried = false
     // The dedicated verb is the consent decision; the generic `set` verb never
     // carries an override flag.
     root.startWorker(overrideConflict === true ? overrideProc : setProc,
@@ -198,6 +229,23 @@ Item {
   // the dedicated `override` verb, the same structural consent path.
   function resendWithConsent() {
     if (!root.pendingWritePayload) return
+    var currentStamp = root.modelData ? (root.modelData.bindings_stamp || null) : null
+    if (root.stampKey(root.pendingWriteStamp) !== root.stampKey(currentStamp)) {
+      // The stamp moved while the conflict dialog was open. The list the user
+      // confirmed is gone, so the confirmation is invalidated and the plain
+      // save is re-run to read the conflict model again. A second confirm is
+      // required before anything is overridden.
+      root.invalidateConflictConfirmation()
+      root.rebasePendingWrite(currentStamp)
+      root.staleRebaseTried = true
+      root.loadData()
+      root.showToast("The bindings file changed while you were reviewing the "
+                     + "conflict. The list was refreshed — confirm again.", true)
+      if (root.pendingWritePayload) {
+        root.startWorker(setProc, 70000, root.pendingWritePayload)
+      }
+      return
+    }
     root.startWorker(overrideProc, 70000, root.pendingWritePayload)
   }
 
@@ -237,21 +285,41 @@ Item {
     // fall through to the success toast.
     if (!parsed) {
       root.showToast("Not saved: the backend produced no answer", true)
+      root.loadData()
       return
     }
     if (parsed.stale === true) {
-      // Another application wrote the file after this editor loaded it. Rebase
-      // onto the snapshot the backend just read: the dialog keeps every field,
-      // so the user's proposed edit is not dropped.
+      // Another application wrote the file while this dialog was open. Moving
+      // the stamp without re-reading the conflict model left the user
+      // confirming an override against a list that no longer matched the file.
       if (parsed.stamp && root.modelData) root.modelData.bindings_stamp = parsed.stamp
-      root.showToast("Not saved: the file changed on disk since this dialog opened. "
-                     + "Your edit is still here — review it and save again.", true)
+      // The answer belonged to the previous snapshot; it is void now.
+      root.invalidateConflictConfirmation()
+      // Refresh the model AND its conflict list as one operation with the stamp.
+      root.loadData()
+      let rebased = false
+      if (!root.staleRebaseTried && root.rebasePendingWrite(parsed.stamp || null)) {
+        root.staleRebaseTried = true
+        rebased = true
+        // Plain set, never `override`: the backend re-checks the chord against
+        // the new file and shows the current conflict list for a fresh confirm.
+        root.startWorker(setProc, 70000, root.pendingWritePayload)
+      }
+      root.showToast(rebased
+        ? "The file changed on disk. The conflict list was refreshed — review it and confirm again."
+        : "Not saved: the file changed on disk since this dialog opened. "
+          + "Your edit is still here — review it and save again.", true)
       return
     }
+    // Every non-stale outcome shows the model the write produced (including the
+    // refreshed conflict list). The stale branch above refreshes with its own
+    // new stamp before re-arming.
+    root.loadData()
     if (parsed.occupied === true) {
       // The save-time re-check found an occupied shortcut. Show exactly what is
       // there and send consent only if the user confirms the override.
       root.pendingOccupied = parsed
+      root.staleRebaseTried = false
       overrideConflictDialog.message = root.occupiedMessage(parsed)
       overrideConflictDialog.opened = true
       return
@@ -271,6 +339,7 @@ Item {
       root.showToast(saved)
     }
     root.pendingWritePayload = ""
+    root.pendingWriteStamp = null
     root.pendingOccupied = null
     if (editDialog.opened) editDialog.opened = false
   }
@@ -279,6 +348,9 @@ Item {
   // a chord (Omarchy ships ALT+TAB with two actions), and deleting by chord alone
   // removed a sibling the user never touched.
   function resetKeybinding(key, defaultKey, description, action) {
+    root.pendingWritePayload = ""
+    root.pendingWriteStamp = null
+    root.staleRebaseTried = false
     root.startWorker(resetProc, 70000, JSON.stringify({
       key: key,
       default_key: defaultKey || "",
@@ -289,6 +361,9 @@ Item {
   }
 
   function enableKeybinding(key) {
+    root.pendingWritePayload = ""
+    root.pendingWriteStamp = null
+    root.staleRebaseTried = false
     root.startWorker(enableProc, 70000, JSON.stringify({
       key: key,
       expected_stamp: root.modelData.bindings_stamp || null
@@ -296,6 +371,9 @@ Item {
   }
 
   function disableKeybinding(key, description, action) {
+    root.pendingWritePayload = ""
+    root.pendingWriteStamp = null
+    root.staleRebaseTried = false
     root.startWorker(disableProc, 70000, JSON.stringify({
       key: key,
       description: (description === undefined || description === null) ? "" : description,
@@ -513,7 +591,6 @@ Item {
         var wasStopped = watchdogStopped
         watchdogStopped = false
         if (wasStopped) return  // the watchdog already reported and reloaded
-        root.loadData()
         root.handleWriteResult(text, "Keybinding saved & applied to Hyprland!")
       }
     }
@@ -543,7 +620,6 @@ Item {
         var wasStopped = watchdogStopped
         watchdogStopped = false
         if (wasStopped) return
-        root.loadData()
         root.handleWriteResult(text, "Keybinding saved & applied to Hyprland!")
       }
     }
@@ -570,7 +646,6 @@ Item {
         var wasStopped = watchdogStopped
         watchdogStopped = false
         if (wasStopped) return
-        root.loadData()
         root.handleWriteResult(text, "Keybinding reset to default!")
       }
     }
@@ -597,7 +672,6 @@ Item {
         var wasStopped = watchdogStopped
         watchdogStopped = false
         if (wasStopped) return
-        root.loadData()
         root.handleWriteResult(text, "Keybinding re-enabled!")
       }
     }
@@ -624,7 +698,6 @@ Item {
         var wasStopped = watchdogStopped
         watchdogStopped = false
         if (wasStopped) return
-        root.loadData()
         root.handleWriteResult(text, "Keybinding disabled!")
       }
     }
@@ -2102,6 +2175,11 @@ Item {
         onCanceled: {
           overrideConflictDialog.opened = false
           root.pendingOccupied = null
+          // The question was declined: its payload must not be replayed by a
+          // later, unrelated stale answer.
+          root.pendingWritePayload = ""
+          root.pendingWriteStamp = null
+          root.staleRebaseTried = false
         }
       }
 

@@ -3158,18 +3158,35 @@ def _written_bind_identity(entry):
 LUAC_NAMES = ("luac", "luac5.4", "luac5.3", "luac4")
 
 
+class _CompileUnavailable(RuntimeError):
+    """The Lua compile check could not be performed.
+
+    A check that does not run is not a pass: callers must refuse instead of
+    treating the file as validated. Kept distinct from a real compiler verdict
+    so "luac rejected this text" and "there was no luac to ask" cannot be
+    confused.
+    """
+
+
 def _lua_compile_error(text: str, luac: str = "") -> str:
     """First line of the Lua compiler's complaint about ``text``, or "".
 
     ``luac -p`` only parses (no execution), so the ``hl``/``o`` helpers being
-    runtime globals is fine. With no trusted compiler this returns ""; the
-    fail-closed refusal for that case lives in ``_assert_lua_compiles`` so every
-    write (not just a function row) is refused rather than silently unchecked.
+    runtime globals is fine. When no trusted compiler exists, or the compiler
+    cannot be started/reaped, this raises ``_CompileUnavailable``: an unperformed
+    check must never look like a clean one.
     """
     luac = luac or next((p for p in (_trusted_binary(n) for n in LUAC_NAMES) if p), "")
     if not luac:
-        return ""
+        raise _CompileUnavailable(
+            "no trusted Lua compiler (luac) was found to validate the text")
+    # A UTF-8 BOM is preserved at byte 0 by the writer but is not Lua syntax;
+    # compiling it would reject an otherwise valid file.
+    if text.startswith("\ufeff"):
+        text = text[1:]
     if not text.strip():
+        # An empty file has nothing to parse, and luac accepts it. Do not spawn a
+        # compiler just to confirm that a blank file is blank.
         return ""
     # Beside the file it checks, like the other temp writers: a SIGKILL mid-compile
     # used to leave a copy of bindings.lua (with its commands) in the shared temp.
@@ -3182,10 +3199,15 @@ def _lua_compile_error(text: str, luac: str = "") -> str:
             f.write(text)
         try:
             res_rc, res_out, res_err = _run_in_own_group([luac, "-p", tmp], 10)
-        except Exception:
-            return ""  # a broken compiler is not a reason to lose the edit
+        except OutputTooLarge as exc:
+            raise _CompileUnavailable(
+                "the Lua compiler produced more output than can be checked") from exc
+        except Exception as exc:
+            raise _CompileUnavailable(
+                "the Lua compiler could not be run: " + str(exc)) from exc
         if res_rc is None:
-            return ""  # an unreapable compiler is not a reason to lose the edit
+            raise _CompileUnavailable(
+                "the Lua compiler could not be reaped after it was run")
         if res_rc != 0:
             first = (res_err or res_out or "").strip().splitlines()
             # The first line starts with our temp file's path, which means nothing
@@ -3278,28 +3300,32 @@ def _has_function_action(text: str) -> bool:
 
 
 def _assert_lua_compiles(text: str, original: str = "") -> None:
-    """Refuse a write that would leave a file Hyprland cannot parse.
+    """Refuse a write/reload that would leave Hyprland with unparsed Lua.
 
-    Only OUR change matters: a file that was already broken stays editable (the
-    plugin has always preserved such bytes verbatim), but a file that compiled
-    before must still compile - otherwise one bad save makes Hyprland drop every
-    user override in it.
+    The compile check is mandatory and its result must be a successful parse.
+    If no trusted ``luac`` can be resolved, or the compiler cannot be run/reaped,
+    the result is unverifiable and MUST be refused: an unperformed check is not
+    a pass. (The shape checks are a token stack, not a parser, so they cannot
+    substitute for it.) The file that is already on disk gets no exemption: the
+    user's edit has to leave valid Lua, exactly like a fresh save, so a new bad
+    statement can never ride along with an unrelated change.
 
-    The compile check is mandatory. If no trusted ``luac`` can be resolved or
-    run, the result is unverifiable and MUST be refused: an unperformed check is
-    not a pass. (The shape checks are a token stack, not a parser, so they cannot
-    substitute for it.)
+    ``original`` is accepted for call-site compatibility and future diagnostics;
+    it is deliberately not used to whitelist a broken result.
     """
     luac = next((p for p in (_trusted_binary(n) for n in LUAC_NAMES) if p), "")
     if not luac:
         raise ValueError(
             "refusing to write: no trusted Lua compiler (luac) was found to "
-            "validate the result; install lua or use a dispatcher form")
-    error = _lua_compile_error(text, luac=luac)
+            "validate the result; install lua (which provides luac) and try again")
+    try:
+        error = _lua_compile_error(text, luac=luac)
+    except _CompileUnavailable as exc:
+        raise ValueError(
+            "refusing to write: the Lua compile check could not run ("
+            + str(exc) + "); install lua so the result can be validated")
     if not error:
         return
-    if _lua_compile_error(original, luac=luac):
-        return  # already broken before us; do not make the user unable to fix it
     raise ValueError(
         "refusing to write: the resulting bindings.lua would not compile ("
         + error + ")")
@@ -4027,11 +4053,6 @@ def _write_user_bindings_locked(lines_to_add=None, unbinds_to_add=None, keys_to_
             final_output.append(line)
             prev_blank = False
 
-    # Last gate before the file is committed: compile it, when a Lua compiler is
-    # installed. A file that does not parse makes Hyprland drop every user override
-    # in it, and no shape check of ours can promise a parser's verdict.
-    _assert_lua_compiles(newline.join(final_output), existing_content)
-
     final_content = bom + newline.join(final_output) + newline
     # Refuse an output the next write could not read back. The keep-disabled edit
     # used to learn this only on its SECOND write, after the first had already
@@ -4042,11 +4063,13 @@ def _write_user_bindings_locked(lines_to_add=None, unbinds_to_add=None, keys_to_
             f"the edited bindings file would exceed the {MAX_FILE_BYTES}-byte "
             "cap, refusing to write")
 
-    # FINAL compare-and-swap, after the (possibly slow) Lua compile gate and
-    # immediately before the backup/commit. The entry read can be seconds old;
-    # without this re-read an editor saving in that window would still be
-    # overwritten. The lock token is re-verified too, so a replaced/unlinked
-    # lock cannot leave two writers committing against different inodes.
+    # Compare-and-swap immediately before the backup/commit. The entry read can
+    # be seconds old; without this re-read an editor saving in that window would
+    # still be overwritten. The atomic writer repeats this check after the
+    # (possibly slow) Lua compile gate, so the commit is still guarded by the
+    # narrowest possible window. The lock token is re-verified too, so a
+    # replaced/unlinked lock cannot leave two writers committing against
+    # different inodes.
     if _writer_lock is not None:
         _writer_lock.verify()
     final_raw = b""
@@ -4079,16 +4102,29 @@ def _write_user_bindings_locked(lines_to_add=None, unbinds_to_add=None, keys_to_
     backup_content = final_raw.decode("utf-8") if final_exists else ""
 
     # A command that changes nothing must not rewrite bytes: `enable` on a chord
-    # with no unbind collapsed the file's blank lines and replaced the inode.
+    # with no unbind collapsed the file's blank lines and replaced the inode. No
+    # bytes are committed, so there is nothing for the compile gate to validate.
     if final_exists and final_content == backup_content:
         return {"success": True, "key": None, "message": "no change"}
 
+    # Last gate before the file is committed: the result MUST compile. A file that
+    # does not parse makes Hyprland drop every user override in it, and no shape
+    # check of ours can promise a parser's verdict. An unperformed check refuses
+    # rather than passing (see _assert_lua_compiles).
+    _assert_lua_compiles(newline.join(final_output), existing_content)
+
+    backup_path = resolved_path + ".bak"
+    bak_tmp = ""
     if final_exists:
-        backup_path = resolved_path + ".bak"
         # Unique temp file + atomic replace instead of O_TRUNC on the predictable
         # .bak path: a planted hard link or symlink there cannot destroy another
         # file's contents. The .bak lands beside the resolved target so
         # dotfile-managed links keep working.
+        #
+        # It is staged here but COMMITTED only after the bindings file itself has
+        # committed (below). The final compare-and-swap inside the atomic writer
+        # can still refuse the save; replacing .bak first would have displaced the
+        # user's previous known-good backup even though nothing was saved.
         bak_fd, bak_tmp = tempfile.mkstemp(dir=target_dir, prefix=".bindings_", suffix=".bak.tmp")
         try:
             bak_stat = os.fstat(bak_fd)
@@ -4106,7 +4142,6 @@ def _write_user_bindings_locked(lines_to_add=None, unbinds_to_add=None, keys_to_
                 raise ValueError("backup temp path was replaced; refusing to commit")
             if _writer_lock is not None:
                 _writer_lock.verify()
-            os.replace(bak_tmp, backup_path)
         except BaseException:
             if os.path.exists(bak_tmp):
                 try:
@@ -4121,7 +4156,31 @@ def _write_user_bindings_locked(lines_to_add=None, unbinds_to_add=None, keys_to_
                                     expected_stamp=expected_stamp,
                                     proposed=proposed)
     except _StaleCommit as exc:
+        # The save was refused: the previous .bak is still exactly where it was.
+        if bak_tmp and os.path.exists(bak_tmp):
+            try:
+                os.unlink(bak_tmp)
+            except OSError:
+                pass
         return _stale_result(exc.stamp, proposed)
+    except BaseException:
+        if bak_tmp and os.path.exists(bak_tmp):
+            try:
+                os.unlink(bak_tmp)
+            except OSError:
+                pass
+        raise
+
+    if bak_tmp:
+        try:
+            os.replace(bak_tmp, backup_path)
+        except BaseException:
+            if os.path.exists(bak_tmp):
+                try:
+                    os.unlink(bak_tmp)
+                except OSError:
+                    pass
+            raise
 
 
 class OutputTooLarge(RuntimeError):
@@ -4237,8 +4296,160 @@ def _run_in_own_group(argv, timeout: int, max_output: int = MAX_SUBPROCESS_OUTPU
             b"".join(err_chunks).decode("utf-8", "replace"))
 
 
+def recover_from_backup(expected_stamp=None):
+    """Explicitly restore ``bindings.lua`` from its ``.bak``.
+
+    This is recovery, never the silent path: it is only ever reached by the
+    dedicated ``recover`` action after the user asked for it. The backup must
+    itself pass the mandatory Lua compile check before it is applied, and the
+    restore is a compare-and-swap like every other write. If the write fails,
+    the file that was there before the attempt is put back; a stale refusal
+    leaves the external writer's bytes untouched. In both cases the
+    pre-existing ``.bak`` is left byte-identical.
+
+    The backup is never rewritten here: it is the recovery source.
+    """
+    cfg_dir = os.path.dirname(USER_BINDINGS_PATH)
+    # Validate the target before creating anything, exactly like a normal write.
+    _resolve_bindings_write_path(USER_BINDINGS_PATH)
+    os.makedirs(cfg_dir, exist_ok=True)
+    resolved_path, exists = _resolve_bindings_write_path(USER_BINDINGS_PATH)
+    target_dir = os.path.dirname(resolved_path) or cfg_dir
+    os.makedirs(target_dir, exist_ok=True)
+    backup_path = resolved_path + ".bak"
+    proposed = {"recover": True}
+
+    with _exclusive_file_lock(resolved_path) as writer_lock:
+        current_content = ""
+        current_stamp = _absent_stamp()
+        if exists:
+            try:
+                src_fd = os.open(resolved_path,
+                                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                src_fd = None
+            except OSError as exc:
+                raise ValueError(
+                    f"cannot read the bindings file for recovery: {exc}")
+            if src_fd is not None:
+                try:
+                    raw, src_stat, unstable = _read_fd_stamped(src_fd)
+                finally:
+                    try:
+                        os.close(src_fd)
+                    except OSError:
+                        pass
+                if unstable:
+                    raise ValueError(
+                        "the bindings file changed while it was being read; "
+                        "nothing was recovered — try again")
+                if len(raw) > MAX_FILE_BYTES:
+                    raise ValueError(
+                        f"file exceeds the {MAX_FILE_BYTES}-byte cap, refusing "
+                        "to recover over it")
+                try:
+                    current_content = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise ValueError(
+                        "the bindings file is not valid UTF-8; refusing to "
+                        "recover over it")
+                current_stamp = _stamp_from_raw(raw, src_stat)
+
+        if expected_stamp is not None and not _stamp_matches(expected_stamp,
+                                                             current_stamp):
+            return _stale_result(current_stamp, proposed)
+
+        try:
+            backup_content = _read_bounded_regular_file(backup_path)
+        except (OSError, UnicodeDecodeError):
+            backup_content = None
+        if backup_content is None:
+            return {"success": False,
+                    "error": "no readable UTF-8 recovery backup "
+                             "(bindings.lua.bak) was found beside the bindings "
+                             "file; nothing was changed"}
+        try:
+            _assert_lua_compiles(backup_content)
+        except ValueError as exc:
+            return {"success": False,
+                    "error": "refusing to recover: " +
+                             str(exc).replace("refusing to write: ", "", 1)}
+
+        def _put_back_previous():
+            """Best-effort restore of the bytes present before this attempt."""
+            if exists:
+                _atomic_write_bindings_file(
+                    resolved_path, current_content, target_dir, True,
+                    writer_lock=writer_lock, expected_stamp=None,
+                    proposed=proposed)
+            else:
+                try:
+                    os.unlink(resolved_path)
+                except FileNotFoundError:
+                    pass
+
+        try:
+            _atomic_write_bindings_file(
+                resolved_path, backup_content, target_dir, exists,
+                writer_lock=writer_lock, expected_stamp=expected_stamp,
+                proposed=proposed)
+        except _StaleCommit as exc:
+            # The CAS refused before the replace, so the file (and the external
+            # writer's newer bytes) are untouched; do not clobber them.
+            return _stale_result(exc.stamp, proposed)
+        except BaseException as exc:
+            try:
+                _put_back_previous()
+            except BaseException as rollback_exc:
+                raise ValueError(
+                    "recovery failed and the previous file could not be "
+                    f"restored: {rollback_exc}") from exc
+            return {"success": False,
+                    "error": "recovery failed; the previous file was restored ("
+                             + str(exc) + ")"}
+
+        reload_status = reload_hyprland()
+        return {
+            "success": True,
+            "recovered": True,
+            "reload": reload_status,
+            "reload_success": bool(reload_status.get("success", False)),
+            "reload_errors": reload_status.get("config_errors", ""),
+        }
+
+
+def _bindings_compile_refusal_for_reload() -> str:
+    """Why the current bindings file must not be reloaded, or "".
+
+    A reload applies whatever is on disk. It is therefore gated exactly like a
+    write: a file that cannot be read or does not compile is never handed to
+    Hyprland, because one bad file makes the compositor drop every user
+    override. An absent file is fine (there is nothing to parse).
+    """
+    path = USER_BINDINGS_PATH
+    try:
+        text = _read_bounded_regular_file(path)
+    except (OSError, UnicodeDecodeError):
+        return ("refusing to reload: the bindings file is not readable UTF-8, "
+                "so it cannot be validated")
+    if text is None:
+        if os.path.lexists(path):
+            return ("refusing to reload: the bindings file could not be read or "
+                    "is larger than the supported size, so it cannot be validated")
+        return ""
+    try:
+        _assert_lua_compiles(text)
+    except ValueError as exc:
+        return str(exc).replace("refusing to write:", "refusing to reload:", 1)
+    return ""
+
+
 def reload_hyprland():
     """Reload Hyprland configuration and check for errors."""
+    refusal = _bindings_compile_refusal_for_reload()
+    if refusal:
+        return {"success": False, "reload_output": "",
+                "config_errors": refusal}
     hyprctl = _hyprctl()
     if not hyprctl:
         # No trustworthy binary: say so instead of reporting an applied reload.
@@ -4996,6 +5207,7 @@ PAYLOAD_KEYS = {
     "reset": {"key", "default_key", "description", "action", "expected_stamp"},
     "disable": {"key", "description", "action", "expected_stamp"},
     "enable": {"key", "expected_stamp"},
+    "recover": {"expected_stamp"},
     "menu-install": {"expected_stamp"},
     "menu-remove": {"expected_stamp"},
 }
@@ -5206,6 +5418,28 @@ def main():
         if isinstance(res, dict) and res.get("success") is False:
             # The panel reads the JSON, but a shell caller checks $?: a refused
             # write must not exit 0.
+            sys.exit(1)
+
+    elif cmd == "recover":
+        if len(sys.argv) > 2:
+            print(json.dumps({
+                "success": False,
+                "error": "recovery takes no arguments; pass one JSON object "
+                         "with expected_stamp on stdin",
+            }))
+            sys.exit(2)
+        payload, payload_error = _read_payload()
+        if payload is None:
+            print(json.dumps({"success": False, "error": payload_error}))
+            sys.exit(1)
+        try:
+            _check_payload_keys(payload, cmd)
+            expected_stamp = _payload_stamp_required(payload, cmd)
+            res = recover_from_backup(expected_stamp=expected_stamp)
+        except Exception as e:  # noqa: BLE001 — always emit JSON for the UI
+            res = {"success": False, "error": str(e)}
+        print(json.dumps(res))
+        if isinstance(res, dict) and res.get("success") is False:
             sys.exit(1)
 
     elif cmd == "reload":
