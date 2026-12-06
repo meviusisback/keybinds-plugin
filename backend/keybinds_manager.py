@@ -960,19 +960,21 @@ def _occupied_bindings(chord: str, previous_entry=None) -> list:
     return occupied
 
 
-def _override_consent(confirm_override=False, override_conflicts=False,
-                      force=None) -> bool:
+def _override_consent(confirm_override=False, force=None) -> bool:
     """The one place that decides whether removing a binding is authorised.
 
     The save action alone is NOT consent: the editor sends ``confirm_override``
     only after it has shown the conflict dialog, and ``force`` is the explicit
-    CLI spelling of the same separate decision.
+    CLI spelling of the same separate decision. There is deliberately no
+    ``override_conflicts`` default/alias here — that legacy flag was the finding
+    itself, and a future caller must not be able to re-open the implicit
+    override by passing it.
     """
     if force is True:
         return True
     if isinstance(force, str):
         return force.strip().lower() in ("1", "true", "yes", "on")
-    return bool(confirm_override or override_conflicts)
+    return bool(confirm_override)
 
 
 def _row_in_file(entry) -> bool:
@@ -1899,17 +1901,25 @@ _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 # nanosecond epoch exactly (it is > 2^53), which would make every retry look
 # stale.
 
-def _stamp_from_raw(raw: bytes, st=None) -> dict:
+def _stamp_from_raw(raw: bytes, st=None, truncated=None) -> dict:
+    # ``size`` is the real file size from stat (not the bytes we could read):
+    # the reader stops at MAX_FILE_BYTES + 1, and an over-cap file must still
+    # report how big it really is. ``truncated`` says the SHA-256 covers only
+    # that prefix. Writers refuse over-cap files, so this flag is diagnostic,
+    # but it keeps the stamp honest instead of implying a full-content hash.
+    real_size = int(getattr(st, "st_size", len(raw))) if st is not None else len(raw)
+    is_truncated = len(raw) > MAX_FILE_BYTES if truncated is None else bool(truncated)
     return {
         "exists": True,
-        "size": len(raw),
+        "size": real_size,
+        "truncated": is_truncated,
         "mtime_ns": str(getattr(st, "st_mtime_ns", 0) or 0),
         "sha256": hashlib.sha256(raw).hexdigest(),
     }
 
 
 def _absent_stamp() -> dict:
-    return {"exists": False, "size": 0, "mtime_ns": "0",
+    return {"exists": False, "size": 0, "truncated": False, "mtime_ns": "0",
             "sha256": _EMPTY_SHA256}
 
 
@@ -1958,27 +1968,57 @@ def _stamp_matches(expected, actual) -> bool:
     try:
         return (str(expected.get("mtime_ns")) == str(actual.get("mtime_ns"))
                 and int(expected.get("size")) == int(actual.get("size"))
+                and bool(expected.get("truncated", False))
+                == bool(actual.get("truncated", False))
                 and str(expected.get("sha256", "")) == str(actual.get("sha256", "")))
     except (TypeError, ValueError):
         return False
+
+
+def _lock_file_path(path: str) -> str:
+    """Stable lock path that never lands beside the user's config file.
+
+    A lock file next to ``bindings.lua`` is permanent by design (removing it
+    would reintroduce the classic unlink race), so a dotfile-managed
+    ``~/.config/hypr -> ~/dotfiles`` link would leave ``bindings.lua.lock`` in
+    the dotfiles repo for ``git add -A``/chezmoi to commit. Keep it in
+    ``$XDG_RUNTIME_DIR`` (per-user, tmpfs, cleared on logout) keyed by a hash of
+    the resolved target, so a writer following a symlink and one using the link
+    share the same lock. Fall back to a per-user temp directory, never the
+    config directory.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime) and os.access(runtime, os.W_OK | os.X_OK):
+        lock_dir = os.path.join(runtime, "meviusisback.keybinds")
+    else:
+        lock_dir = os.path.join(tempfile.gettempdir(),
+                                f"meviusisback-keybinds-{os.getuid()}")
+    digest = hashlib.sha256(os.path.realpath(path).encode("utf-8")).hexdigest()
+    return os.path.join(lock_dir, "bindings-" + digest + ".lock")
 
 
 @contextlib.contextmanager
 def _exclusive_file_lock(path: str):
     """Hold an exclusive advisory lock for the whole read-modify-write.
 
-    A sidecar ``<path>.lock`` is used rather than the config file itself because
+    A separate lock file is used rather than the config file itself because
     every successful write replaces the config inode with ``os.replace``; locking
     the file would leave two writers holding locks on two different inodes. The
-    sidecar also makes the lock work between threads and between processes.
+    lock lives outside the config tree (see ``_lock_file_path``) so creating it
+    for a read, or before a refused stale write returns, leaves nothing for git
+    or a dotfile manager to pick up.
     """
     if fcntl is None:  # pragma: no cover - Linux is the only supported target
         yield
         return
-    lock_path = path + ".lock"
+    lock_path = _lock_file_path(path)
     directory = os.path.dirname(lock_path) or "."
-    os.makedirs(directory, exist_ok=True)
     try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        # Do not trust a pre-existing shared directory (notably the fallback in
+        # /tmp): the lock only serialises our writers if others cannot write it.
+        if stat.S_IMODE(os.stat(directory).st_mode) != 0o700:
+            os.chmod(directory, 0o700)
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as exc:
         raise ValueError(f"cannot lock {path} for writing: {exc}")
@@ -3960,7 +4000,6 @@ def reload_hyprland():
 
 
 def set_keybinding(key: str, description: str, command: str, action: str = "", old_key: str = "",
-                   override_conflicts: bool = False,
                    old_description: str = "", old_command: str = "", old_action: str = "",
                    keep_disabled: bool = False, confirm_override: bool = False,
                    force=None, expected_stamp=None):
@@ -3976,6 +4015,11 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
     passed the user's separate ``confirm_override`` (or CLI ``force``) consent.
     ``expected_stamp`` is the snapshot the editor loaded; a mismatch returns a
     ``{"stale": True, "proposed": ...}`` result without touching the file.
+
+    The stamp is what makes the consent decision sound: with it, the locked CAS
+    catches every racing write. Without one, a binding that appears between the
+    occupancy check and the write is not re-checked, so consent there is
+    advisory rather than a guarantee.
     """
     norm_key = normalize_key_chord(key)
     norm_old_key = normalize_key_chord(old_key) if old_key else ""
@@ -4136,17 +4180,16 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
     binds = [bind_entry]
 
     # Report a stale snapshot before the consent decision: the model an editor
-    # used to decide "occupied" may itself be out of date. The writer re-checks
-    # the same stamp under its lock; this early answer only makes the refusal
-    # precise and keeps the proposed edit in the response.
+    # used to decide "occupied" may itself be out of date. This pre-lock read is
+    # only a precision aid (it refuses earlier and keeps the proposed edit in the
+    # response); the check inside write_user_bindings runs under the writer lock
+    # and stays authoritative.
     if expected_stamp is not None:
         current_stamp = compute_file_stamp(USER_BINDINGS_PATH)
         if not _stamp_matches(expected_stamp, current_stamp):
             return _stale_result(current_stamp, proposed)
 
-    consent = _override_consent(confirm_override=confirm_override,
-                                override_conflicts=override_conflicts,
-                                force=force)
+    consent = _override_consent(confirm_override=confirm_override, force=force)
     override_keys = []
     if not in_place:
         # Re-check the chord against the CURRENT file at save time, not against

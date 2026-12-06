@@ -3269,6 +3269,66 @@ class TestHancoreSnapshotAndConsent(unittest.TestCase):
             "SUPER + K", "Mine", "mine", confirm_override=True)
         self.assertTrue(res2["success"], res2)
 
+    def test_writer_lock_never_lands_in_the_dotfiles_tree(self):
+        # A dotfile-managed bindings.lua (config link -> dotfiles repo) must not
+        # gain a permanent, git-visible lock sidecar from a save.
+        runtime = os.path.join(self._tmp.name, "runtime")
+        os.makedirs(runtime, exist_ok=True)
+        dot_dir = os.path.join(self._tmp.name, "dotfiles", "hypr")
+        os.makedirs(dot_dir, exist_ok=True)
+        target = os.path.join(dot_dir, "bindings.lua")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("-- tracked in dotfiles\n")
+        link_dir = os.path.join(self._tmp.name, ".config", "hypr")
+        os.makedirs(link_dir, exist_ok=True)
+        link = os.path.join(link_dir, "bindings.lua")
+        if os.path.lexists(link):
+            os.remove(link)
+        os.symlink(target, link)
+
+        saved_path = keybinds_manager.USER_BINDINGS_PATH
+        saved_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        keybinds_manager.USER_BINDINGS_PATH = link
+        os.environ["XDG_RUNTIME_DIR"] = runtime
+        try:
+            res = keybinds_manager.write_user_bindings(
+                lines_to_add=[{"key": "SUPER + Z", "description": "Z",
+                               "command": "z"}],
+                unbinds_to_add=["SUPER + Z"])
+            self.assertFalse(isinstance(res, dict) and res.get("stale"), res)
+            with open(target, encoding="utf-8") as f:
+                self.assertIn("z", f.read())
+            # Neither the dotfiles target's directory nor the config link's
+            # directory may contain the lock sidecar.
+            self.assertEqual([n for n in os.listdir(dot_dir) if "lock" in n], [])
+            self.assertEqual([n for n in os.listdir(link_dir) if "lock" in n], [])
+            lock_dir = os.path.join(runtime, "meviusisback.keybinds")
+            self.assertTrue(os.path.isdir(lock_dir), lock_dir)
+            self.assertEqual(len(os.listdir(lock_dir)), 1, os.listdir(lock_dir))
+        finally:
+            keybinds_manager.USER_BINDINGS_PATH = saved_path
+            if saved_runtime is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = saved_runtime
+
+    def test_stamp_is_honest_for_an_oversized_file(self):
+        padded = "-- " + ("a" * (keybinds_manager.MAX_FILE_BYTES + 50))
+        self._write(padded)
+        stamp = keybinds_manager.compute_file_stamp(self.path)
+        self.assertTrue(stamp["truncated"], stamp)
+        self.assertEqual(stamp["size"], os.path.getsize(self.path))
+        # A normal file is not flagged as truncated.
+        self._write("-- small\n")
+        self.assertFalse(keybinds_manager.compute_file_stamp(self.path)["truncated"])
+
+    def test_legacy_override_conflicts_flag_is_gone(self):
+        # The finding named this flag; it must not be possible to re-open the
+        # implicit override by passing it again.
+        import inspect
+        params = inspect.signature(keybinds_manager.set_keybinding).parameters
+        self.assertNotIn("override_conflicts", params)
+
     def test_dialog_sends_consent_only_after_confirmation(self):
         root = pathlib.Path(__file__).parent.parent
         dialog = (root / "EditKeybindDialog.qml").read_text(encoding="utf-8")
