@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "meviusisback.keybinds",
   "name": "Keybindings",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "author": "meviusisback",
   "license": "MIT",
   "description": "Graphical frontend to view, modify, create, and manage Hyprland keybindings with conflict detection. Requires Omarchy 4.6.0 or newer.",

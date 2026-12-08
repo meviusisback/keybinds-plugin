@@ -1609,9 +1609,16 @@ Item {
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
-                      keyRecorder.value = suggestChip.modelData
-                      root.actionKey = suggestChip.modelData
+                      // Assigning .value is what publishes the choice: KeyRecorder's
+                      // onValueChanged puts it on root.actionKey, which recomputes
+                      // suggestedKeys and rebuilds this very delegate. Anything after
+                      // that assignment runs in the destroyed delegate's context,
+                      // where even the ids stop resolving - that is the
+                      // "ReferenceError: keyRecorder is not defined" this handler
+                      // used to log on every suggested-shortcut click. So the
+                      // assignment stays last and the propagation does the rest.
                       keyRecorder.stopRecording()
+                      keyRecorder.value = suggestChip.modelData
                     }
                   }
 
