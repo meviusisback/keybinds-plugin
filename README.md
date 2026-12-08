@@ -115,6 +115,8 @@ omarchy-keybinds reload
 - Python 3.10+ (backend engine, standard library)
 - A trusted Lua compiler (`lua`/`luac`, e.g. the `lua` package) for saving and reloading bindings: every save is compiled with `luac -p` before it is committed, an explicit recovery compiles the backup before restoring it, and `reload` refuses a file it cannot validate. A host without a trusted one refuses those actions with a visible message instead of writing or reloading unchecked Lua.
 
+The status colours bind the `warning` palette role, which needs Omarchy 4.6.0 or newer (released 5 December 2026). Omarchy 4.5.0 has no `warning` role; it is present in 4.6.0-rc1 and 4.6.0.
+
 ## Configuration
 
 The plugin manages personal overrides in `~/.config/hypr/bindings.lua`:
