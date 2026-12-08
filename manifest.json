@@ -5,7 +5,7 @@
   "version": "1.0.12",
   "author": "meviusisback",
   "license": "MIT",
-  "description": "Graphical frontend to view, modify, create, and manage Hyprland keybindings with conflict detection.",
+  "description": "Graphical frontend to view, modify, create, and manage Hyprland keybindings with conflict detection. Requires Omarchy 4.6.0 or newer.",
   "kinds": [
     "panel"
   ],
