@@ -20,6 +20,8 @@ Item {
   readonly property color background: Commons.Color.background
   readonly property color accent: Commons.Color.accent
   readonly property color urgent: Commons.Color.urgent
+  readonly property color warning: Commons.Color.warning
+  readonly property color muted: Commons.Color.muted
 
   // State
   property var modelData: ({
@@ -1042,7 +1044,7 @@ Item {
             Text {
               textFormat: Text.PlainText
               text: ""
-              color: "white"
+              color: root.foreground
               font.family: Style.font.family
               font.pixelSize: Style.font.title + 8
             }
@@ -1172,7 +1174,7 @@ Item {
             Button {
               text: "⭐ Modified & Custom (" + (root.modelData.total_modified || 0) + ")"
               selected: root.currentTab === "modified"
-              accent: (root.modelData.total_modified > 0) ? "#FF9800" : root.foreground
+              accent: (root.modelData.total_modified > 0) ? root.warning : root.foreground
               horizontalPadding: Style.space(16)
               onClicked: root.currentTab = "modified"
             }
@@ -1359,18 +1361,22 @@ Item {
 
                       readonly property string st: (activeRow.modelData && activeRow.modelData.status) || "default"
                       readonly property bool isConf: Boolean(activeRow.modelData && activeRow.modelData.is_conflict)
+                      // Non-colour cue: a theme can resolve accent and warning to the
+                      // same colour (saule does), so custom and modified must still
+                      // differ. "+" = user-added, "*" = changed, as in a diff/editor.
+                      readonly property string cue: isConf ? "" : (st === "custom" ? "+ " : (st === "modified" ? "* " : ""))
 
                       color: isConf
                         ? Util.alpha(root.urgent, 0.2)
-                        : (st === "custom" ? Util.alpha("#4CAF50", 0.2)
-                          : (st === "modified" ? Util.alpha("#FF9800", 0.2)
+                        : (st === "custom" ? Util.alpha(root.accent, 0.2)
+                          : (st === "modified" ? Util.alpha(root.warning, 0.2)
                             : (st === "disabled" ? Util.alpha(root.foreground, 0.1) : Util.alpha(root.foreground, 0.05))))
 
                       borderSpec: Border.flat(
                         isConf
                           ? root.urgent
-                          : (st === "custom" ? "#4CAF50"
-                            : (st === "modified" ? "#FF9800"
+                          : (st === "custom" ? root.accent
+                            : (st === "modified" ? root.warning
                               : (st === "disabled" ? Util.alpha(root.foreground, 0.3) : Util.alpha(root.foreground, 0.15)))),
                         1
                       )
@@ -1381,11 +1387,11 @@ Item {
                         anchors.centerIn: parent
                         text: (activeRow.modelData && activeRow.modelData.is_conflict)
                           ? "⚠️ CONFLICT"
-                          : (activeRow.modelData && activeRow.modelData.status ? activeRow.modelData.status.toUpperCase() : "DEFAULT")
+                          : cue + (activeRow.modelData && activeRow.modelData.status ? activeRow.modelData.status.toUpperCase() : "DEFAULT")
                         color: (activeRow.modelData && activeRow.modelData.is_conflict)
                           ? root.urgent
-                          : (activeRow.modelData && activeRow.modelData.status === "custom" ? "#4CAF50"
-                            : (activeRow.modelData && activeRow.modelData.status === "modified" ? "#FF9800"
+                          : (activeRow.modelData && activeRow.modelData.status === "custom" ? root.accent
+                            : (activeRow.modelData && activeRow.modelData.status === "modified" ? root.warning
                               : (activeRow.modelData && activeRow.modelData.status === "disabled" ? Util.alpha(root.foreground, 0.4) : root.foreground)))
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption - 2
@@ -1492,7 +1498,7 @@ Item {
                         visible: Boolean(activeRow.modelData && activeRow.modelData.can_enable)
                         text: "Enable"
                         iconText: "✓"
-                        accent: "#4CAF50"
+                        accent: root.accent
                         tooltipText: Boolean(activeRow.modelData && activeRow.modelData.blocked_reason)
                                      ? root.reasonText(activeRow.modelData.blocked_reason) : "Re-enable Keybinding"
                         horizontalPadding: Style.space(8)
@@ -1648,20 +1654,22 @@ Item {
                       radius: Style.cornerRadius
 
                       readonly property string st: (modRow.modelData && modRow.modelData.status) || "modified"
-                      color: (st === "custom") ? Util.alpha("#4CAF50", 0.2)
-                             : (st === "disabled") ? Util.alpha("#9E9E9E", 0.2)
-                             : Util.alpha("#FF9800", 0.2)
-                      borderSpec: Border.flat((st === "custom") ? "#4CAF50"
-                                             : (st === "disabled") ? "#9E9E9E" : "#FF9800", 1)
+                      // Same non-colour cue as the Active tab: "+" custom, "*" modified.
+                      readonly property string cue: st === "custom" ? "+ " : (st === "modified" ? "* " : "")
+                      color: (st === "custom") ? Util.alpha(root.accent, 0.2)
+                             : (st === "disabled") ? Util.alpha(root.muted, 0.2)
+                             : Util.alpha(root.warning, 0.2)
+                      borderSpec: Border.flat((st === "custom") ? root.accent
+                                             : (st === "disabled") ? root.muted : root.warning, 1)
 
                       Text {
                         textFormat: Text.PlainText
                         id: modStatusText
                         anchors.centerIn: parent
-                        text: (modRow.modelData && modRow.modelData.status ? modRow.modelData.status.toUpperCase() : "MODIFIED")
-                        color: (modRow.modelData && modRow.modelData.status === "custom" ? "#4CAF50"
-                               : (modRow.modelData && modRow.modelData.status === "disabled") ? "#9E9E9E"
-                               : "#FF9800")
+                        text: cue + (modRow.modelData && modRow.modelData.status ? modRow.modelData.status.toUpperCase() : "MODIFIED")
+                        color: (modRow.modelData && modRow.modelData.status === "custom" ? root.accent
+                               : (modRow.modelData && modRow.modelData.status === "disabled") ? root.muted
+                               : root.warning)
                         font.family: Style.font.family
                         font.pixelSize: Style.font.caption - 2
                         font.bold: true
@@ -1758,7 +1766,7 @@ Item {
                         visible: Boolean(modRow.modelData && modRow.modelData.can_enable)
                         text: "Enable"
                         iconText: "✓"
-                        accent: "#4CAF50"
+                        accent: root.accent
                         tooltipText: Boolean(modRow.modelData && modRow.modelData.blocked_reason)
                                      ? root.reasonText(modRow.modelData.blocked_reason) : "Re-enable Keybinding"
                         horizontalPadding: Style.space(8)
@@ -2082,8 +2090,8 @@ Item {
                 Layout.fillWidth: true
                 Layout.preferredHeight: Style.space(100)
                 radius: Style.cornerRadius
-                color: Util.alpha("#4CAF50", 0.08)
-                borderSpec: Border.flat("#4CAF50", 1)
+                color: Util.alpha(root.accent, 0.08)
+                borderSpec: Border.flat(root.accent, 1)
 
                 RowLayout {
                   anchors.centerIn: parent
@@ -2101,7 +2109,7 @@ Item {
                     Text {
                       textFormat: Text.PlainText
                       text: "No Keybinding Conflicts Detected"
-                      color: "#4CAF50"
+                      color: root.accent
                       font.family: Style.font.family
                       font.pixelSize: Style.font.title
                       font.bold: true
