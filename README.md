@@ -2,7 +2,7 @@
 
 # Keybindings
 
-Version 1.0.12
+Version 1.0.13
 
 **A graphical frontend for Omarchy keybindings: view, search, modify and create Hyprland shortcuts with live key recording, smart free-key recommendations, collision detection and safe Lua sync.**
 

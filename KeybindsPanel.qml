@@ -590,8 +590,8 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var wasStopped = watchdogStopped
-        watchdogStopped = false
+        var wasStopped = setProc.watchdogStopped
+        setProc.watchdogStopped = false
         if (wasStopped) return  // the watchdog already reported and reloaded
         root.handleWriteResult(text, "Keybinding saved & applied to Hyprland!")
       }
@@ -619,8 +619,8 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var wasStopped = watchdogStopped
-        watchdogStopped = false
+        var wasStopped = overrideProc.watchdogStopped
+        overrideProc.watchdogStopped = false
         if (wasStopped) return
         root.handleWriteResult(text, "Keybinding saved & applied to Hyprland!")
       }
@@ -645,8 +645,8 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var wasStopped = watchdogStopped
-        watchdogStopped = false
+        var wasStopped = resetProc.watchdogStopped
+        resetProc.watchdogStopped = false
         if (wasStopped) return
         root.handleWriteResult(text, "Keybinding reset to default!")
       }
@@ -671,8 +671,8 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var wasStopped = watchdogStopped
-        watchdogStopped = false
+        var wasStopped = enableProc.watchdogStopped
+        enableProc.watchdogStopped = false
         if (wasStopped) return
         root.handleWriteResult(text, "Keybinding re-enabled!")
       }
@@ -697,8 +697,8 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var wasStopped = watchdogStopped
-        watchdogStopped = false
+        var wasStopped = disableProc.watchdogStopped
+        disableProc.watchdogStopped = false
         if (wasStopped) return
         root.handleWriteResult(text, "Keybinding disabled!")
       }
@@ -714,8 +714,8 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var wasStopped = watchdogStopped
-        watchdogStopped = false
+        var wasStopped = menuSetupCheckProc.watchdogStopped
+        menuSetupCheckProc.watchdogStopped = false
         if (wasStopped) {
           root.menuCheckThenWrite = ""
           menuEntryChecked = true
@@ -779,8 +779,8 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var wasStopped = watchdogStopped
-        watchdogStopped = false
+        var wasStopped = menuSetupWriteProc.watchdogStopped
+        menuSetupWriteProc.watchdogStopped = false
         if (wasStopped) {
           menuEntryChecked = true
           menuSetupDialog.opened = false
@@ -830,8 +830,8 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var wasStopped = watchdogStopped
-        watchdogStopped = false
+        var wasStopped = menuRemoveProc.watchdogStopped
+        menuRemoveProc.watchdogStopped = false
         if (wasStopped) return
         try {
           var parsed = JSON.parse(text)
@@ -1327,6 +1327,16 @@ Item {
                 BorderSurface {
                   id: activeRow
                   required property var modelData
+                  // Non-colour cue: a theme can resolve accent and warning to the
+                  // same colour (saule does), so custom and modified must still
+                  // differ. "+" = user-added, "*" = changed, as in a diff/editor.
+                  // Declared on the row, not on the pill: the pill's Text is a
+                  // nested component, and QML only resolves an unqualified name
+                  // against the reading object, the component root and ids, so a
+                  // property of an enclosing item there is out of scope.
+                  readonly property string cue: (modelData && modelData.is_conflict) ? ""
+                    : (modelData && modelData.status === "custom" ? "+ "
+                      : (modelData && modelData.status === "modified" ? "* " : ""))
                   Layout.fillWidth: true
                   Layout.preferredHeight: Style.space(64)
                   radius: Style.cornerRadius
@@ -1361,10 +1371,6 @@ Item {
 
                       readonly property string st: (activeRow.modelData && activeRow.modelData.status) || "default"
                       readonly property bool isConf: Boolean(activeRow.modelData && activeRow.modelData.is_conflict)
-                      // Non-colour cue: a theme can resolve accent and warning to the
-                      // same colour (saule does), so custom and modified must still
-                      // differ. "+" = user-added, "*" = changed, as in a diff/editor.
-                      readonly property string cue: isConf ? "" : (st === "custom" ? "+ " : (st === "modified" ? "* " : ""))
 
                       color: isConf
                         ? Util.alpha(root.urgent, 0.2)
@@ -1385,9 +1391,11 @@ Item {
                         textFormat: Text.PlainText
                         id: statusText
                         anchors.centerIn: parent
+                        // The cue is a prefix, never a precondition: an empty cue
+                        // must still leave the state word on the pill.
                         text: (activeRow.modelData && activeRow.modelData.is_conflict)
                           ? "⚠️ CONFLICT"
-                          : cue + (activeRow.modelData && activeRow.modelData.status ? activeRow.modelData.status.toUpperCase() : "DEFAULT")
+                          : ((activeRow.cue || "") + (activeRow.modelData && activeRow.modelData.status ? activeRow.modelData.status.toUpperCase() : "DEFAULT"))
                         color: (activeRow.modelData && activeRow.modelData.is_conflict)
                           ? root.urgent
                           : (activeRow.modelData && activeRow.modelData.status === "custom" ? root.accent
@@ -1623,6 +1631,11 @@ Item {
                 BorderSurface {
                   id: modRow
                   required property var modelData
+                  // Same non-colour cue as the Active tab: "+" custom, "*" modified.
+                  // Declared on the row so the pill's Text, a nested component, can
+                  // read it as modRow.cue (see the note on activeRow.cue).
+                  readonly property string cue: (modelData && modelData.status === "custom") ? "+ "
+                    : (modelData && modelData.status === "modified" ? "* " : "")
                   Layout.fillWidth: true
                   Layout.preferredHeight: Style.space(64)
                   radius: Style.cornerRadius
@@ -1654,8 +1667,6 @@ Item {
                       radius: Style.cornerRadius
 
                       readonly property string st: (modRow.modelData && modRow.modelData.status) || "modified"
-                      // Same non-colour cue as the Active tab: "+" custom, "*" modified.
-                      readonly property string cue: st === "custom" ? "+ " : (st === "modified" ? "* " : "")
                       color: (st === "custom") ? Util.alpha(root.accent, 0.2)
                              : (st === "disabled") ? Util.alpha(root.muted, 0.2)
                              : Util.alpha(root.warning, 0.2)
@@ -1666,7 +1677,9 @@ Item {
                         textFormat: Text.PlainText
                         id: modStatusText
                         anchors.centerIn: parent
-                        text: cue + (modRow.modelData && modRow.modelData.status ? modRow.modelData.status.toUpperCase() : "MODIFIED")
+                        // Prefix, not precondition: without a cue the state word
+                        // still has to render (a blank pill hides the state).
+                        text: (modRow.cue || "") + (modRow.modelData && modRow.modelData.status ? modRow.modelData.status.toUpperCase() : "MODIFIED")
                         color: (modRow.modelData && modRow.modelData.status === "custom" ? root.accent
                                : (modRow.modelData && modRow.modelData.status === "disabled") ? root.muted
                                : root.warning)
