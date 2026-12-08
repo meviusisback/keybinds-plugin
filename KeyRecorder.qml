@@ -294,7 +294,7 @@ Item {
         Text {
           textFormat: Text.PlainText
           text: ""
-          color: root.recording ? root.accent : (root.hasConflict ? root.urgent : "white")
+          color: root.recording ? root.accent : (root.hasConflict ? root.urgent : root.foreground)
           font.family: Style.font.family
           font.pixelSize: Style.font.title + 2
         }
