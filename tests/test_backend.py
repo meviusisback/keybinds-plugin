@@ -4070,5 +4070,208 @@ class TestHancoreGuardDeletionSweep(unittest.TestCase):
                               return_value=True))
 
 
+class TestRegionDefaults(unittest.TestCase):
+    """Region default bindings (regions/<region>.lua) must be parsed and enforced.
+
+    Issue #27: ChatGPT, YouTube, X and the other region shortcuts live in a
+    subdirectory the old top-level walk skipped, so the panel never listed them,
+    never warned about a colliding chord and never emitted the hl.unbind that
+    keeps two apps from firing on one keypress.
+    """
+
+    GLOBAL_LUA = ('-- region defaults\n'
+                  'o.bind("SUPER + SHIFT + A", "ChatGPT", { webapp = "https://chatgpt.com" })\n'
+                  'o.bind("SUPER + SHIFT + Y", "YouTube", { webapp = "https://youtube.com/" })\n')
+    CN_LUA = ('o.bind("SUPER + SHIFT + A", "DeepSeek", '
+              '{ webapp = "https://chat.deepseek.com/" })\n')
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = self._tmp.name
+        self.defaults = os.path.join(self.dir, "defaults")
+        os.makedirs(os.path.join(self.defaults, "regions"))
+        with open(os.path.join(self.defaults, "applications.lua"), "w", encoding="utf-8") as f:
+            f.write('o.bind("SUPER + RETURN", "Terminal", o.launch_terminal())\n')
+        self._write_region("global", self.GLOBAL_LUA)
+        self._write_region("cn", self.CN_LUA)
+        self.region_file = os.path.join(self.dir, "region")
+        self._saved = (keybinds_manager.DEFAULT_BINDINGS_DIR,
+                       keybinds_manager.REGION_FILE_PATH,
+                       keybinds_manager.USER_BINDINGS_PATH,
+                       keybinds_manager.reload_hyprland,
+                       keybinds_manager.subprocess.run,
+                       os.environ.get("OMARCHY_REGION_FILE"))
+        keybinds_manager.DEFAULT_BINDINGS_DIR = self.defaults
+        keybinds_manager.REGION_FILE_PATH = self.region_file
+        keybinds_manager.reload_hyprland = lambda: {
+            "success": True, "reload_output": "", "config_errors": ""}
+        keybinds_manager.subprocess.run = lambda *a, **k: types.SimpleNamespace(
+            returncode=0, stdout="", stderr="")
+        os.environ.pop("OMARCHY_REGION_FILE", None)
+        self.home = os.path.join(self.dir, "home")
+        os.makedirs(os.path.join(self.home, ".config", "hypr"), exist_ok=True)
+        self.path = os.path.join(self.home, ".config", "hypr", "bindings.lua")
+        keybinds_manager.USER_BINDINGS_PATH = self.path
+
+    def tearDown(self):
+        (keybinds_manager.DEFAULT_BINDINGS_DIR,
+         keybinds_manager.REGION_FILE_PATH,
+         keybinds_manager.USER_BINDINGS_PATH,
+         keybinds_manager.reload_hyprland,
+         keybinds_manager.subprocess.run,
+         saved_env) = self._saved
+        if saved_env is None:
+            os.environ.pop("OMARCHY_REGION_FILE", None)
+        else:
+            os.environ["OMARCHY_REGION_FILE"] = saved_env
+        self._tmp.cleanup()
+
+    def _write_region(self, name, text):
+        with open(os.path.join(self.defaults, "regions", name + ".lua"), "w",
+                  encoding="utf-8") as f:
+            f.write(text)
+
+    def _set_region(self, text):
+        with open(self.region_file, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def _rows(self):
+        return keybinds_manager.parse_default_bindings()
+
+    def test_global_region_bindings_are_parsed_without_a_region_file(self):
+        rows = self._rows()
+        chatgpt = [r for r in rows if r["description"] == "ChatGPT"]
+        self.assertEqual(1, len(chatgpt), rows)
+        row = chatgpt[0]
+        self.assertEqual("SUPER + SHIFT + A", row["key"])
+        self.assertEqual("default", row["source"])
+        self.assertEqual("Applications", row["category"])
+        self.assertEqual("regions/global.lua", row["file"])
+        self.assertEqual('{ webapp = "https://chatgpt.com" }', row["action"])
+        # The top-level files are still parsed.
+        self.assertTrue(any(r["key"] == "SUPER + RETURN" for r in rows))
+
+    def test_the_region_file_picks_exactly_one_region(self):
+        self._set_region("cn\n")
+        rows = self._rows()
+        descs = {r["description"] for r in rows}
+        self.assertIn("DeepSeek", descs)
+        self.assertNotIn("ChatGPT", descs)       # global must not leak in
+        self.assertNotIn("YouTube", descs)
+        cn = [r for r in rows if r["description"] == "DeepSeek"][0]
+        self.assertEqual("regions/cn.lua", cn["file"])
+        self.assertEqual("Applications", cn["category"])
+
+    def test_region_env_var_wins_like_o_region(self):
+        self._set_region("global\n")
+        override = os.path.join(self.dir, "custom-region")
+        with open(override, "w", encoding="utf-8") as f:
+            f.write("cn")
+        os.environ["OMARCHY_REGION_FILE"] = override
+        descs = {r["description"] for r in self._rows()}
+        self.assertIn("DeepSeek", descs)
+        self.assertNotIn("ChatGPT", descs)
+
+    def test_a_blank_region_file_means_global(self):
+        self._set_region("\n")
+        descs = {r["description"] for r in self._rows()}
+        self.assertIn("ChatGPT", descs)
+
+    def test_an_unknown_region_loads_no_region_file(self):
+        # require_optional skips a region module that does not exist: Hyprland
+        # loads nothing, so the panel must not fall back to global either.
+        self._set_region("eu\n")
+        descs = {r["description"] for r in self._rows()}
+        self.assertNotIn("ChatGPT", descs)
+        self.assertNotIn("DeepSeek", descs)
+        self.assertTrue(any(d == "Terminal" for d in descs))
+
+    def test_a_region_name_cannot_escape_the_regions_directory(self):
+        for bogus in ("../applications", "..%2Fapplications", "/etc/passwd",
+                      "global/../../applications", "global.lua"):
+            with self.subTest(bogus=bogus):
+                self._set_region(bogus + "\n")
+                rows = self._rows()
+                descs = {r["description"] for r in rows}
+                self.assertNotIn("ChatGPT", descs)
+                self.assertNotIn("DeepSeek", descs)
+                # "../applications" would have re-parsed the top-level file.
+                self.assertEqual(
+                    1, sum(1 for r in rows if r["description"] == "Terminal"))
+
+    def test_region_pathology_is_skipped_like_any_other_default_file(self):
+        # An oversized or non-regular region file is refused by the bounded
+        # reader instead of blocking or flooding the model.
+        with open(os.path.join(self.defaults, "regions", "global.lua"), "wb") as f:
+            f.write(b'-- ' + b"x" * (keybinds_manager.MAX_FILE_BYTES + 16) + b"\n"
+                    + self.GLOBAL_LUA.encode())
+        descs = {r["description"] for r in self._rows()}
+        self.assertNotIn("ChatGPT", descs)
+        os.remove(os.path.join(self.defaults, "regions", "global.lua"))
+        os.mkdir(os.path.join(self.defaults, "regions", "global.lua"))
+        descs = {r["description"] for r in self._rows()}
+        self.assertNotIn("ChatGPT", descs)
+
+    def test_user_bind_on_a_region_chord_needs_consent_and_emits_the_unbind(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("")
+        # Without consent the colliding chord is refused and ChatGPT is named.
+        refused = keybinds_manager.set_keybinding(
+            "SUPER + SHIFT + A", "Antigravity", "omarchy-agent --agent agy", "")
+        self.assertFalse(refused["success"])
+        self.assertTrue(refused.get("occupied"))
+        self.assertEqual(["ChatGPT"],
+                         [b["description"] for b in refused.get("occupied_by", [])])
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual("", f.read())
+        # With consent the save shadows the shipped region bind explicitly, so
+        # only the user's app fires on the next keypress.
+        res = keybinds_manager.set_keybinding(
+            "SUPER + SHIFT + A", "Antigravity", "omarchy-agent --agent agy", "",
+            confirm_override=True)
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn('hl.unbind("SUPER + SHIFT + A")', content)
+        self.assertIn('o.bind("SUPER + SHIFT + A", "Antigravity"', content)
+
+    def test_region_chords_are_part_of_the_conflict_graph(self):
+        # A shipped region row stays visible and tidily disabled once the user
+        # shadows the chord with an unbind; with no unbind the model still lists
+        # the region default, and two live binds on that chord are a conflict.
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('hl.unbind("SUPER + SHIFT + A")\n'
+                    'o.bind("SUPER + SHIFT + A", "Antigravity", "agy")\n')
+        model = keybinds_manager.build_complete_model()
+        rows = {r["description"]: r for r in model["active"]
+                if r["key"] == "SUPER + SHIFT + A"}
+        self.assertIn("Antigravity", rows)
+        self.assertIn("ChatGPT", rows)
+        self.assertEqual("disabled", rows["ChatGPT"]["status"])
+        self.assertEqual([], model["conflicts"])
+
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('o.bind("SUPER + SHIFT + A", "Antigravity", "agy")\n'
+                    'o.bind("SUPER + SHIFT + A", "Other", "b")\n')
+        model = keybinds_manager.build_complete_model()
+        conflicts = {c["key"]: sorted(b["description"] for b in c["bindings"])
+                     for c in model["conflicts"]}
+        self.assertEqual(["Antigravity", "Other"],
+                         conflicts.get("SUPER + SHIFT + A"))
+
+    def test_region_default_can_be_disabled_and_enabled_like_any_other(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("")
+        res = keybinds_manager.disable_keybinding(
+            "SUPER + SHIFT + Y", "YouTube", '{ webapp = "https://youtube.com/" }')
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            self.assertIn('hl.unbind("SUPER + SHIFT + Y")', f.read())
+        res = keybinds_manager.enable_keybinding("SUPER + SHIFT + Y")
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            self.assertNotIn("hl.unbind", f.read())
+
+
 if __name__ == "__main__":
     unittest.main()

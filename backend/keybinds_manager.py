@@ -110,6 +110,10 @@ OMARCHY_ROOT = _omarchy_root()
 DEFAULT_BINDINGS_DIR = OMARCHY_ROOT + "/default/hypr/bindings"
 USER_BINDINGS_PATH = os.path.expanduser("~/.config/hypr/bindings.lua")
 CACHE_DIR = os.path.expanduser("~/.cache/omarchy")
+# Mirrors o.region() in Omarchy's default/hypr/helpers.lua: this file names the
+# region the machine was installed for, and Hyprland loads regions/<name>.lua.
+REGION_FILE_PATH = "/etc/omarchy/region"
+REGION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 # Standard modifier weights for consistent ordering
 MODIFIER_ORDER = {"SUPER": 1, "SHIFT": 2, "CTRL": 3, "CONTROL": 3, "ALT": 4}
@@ -2560,8 +2564,96 @@ def get_mouse_scroll_settings():
     return settings
 
 
+def _active_region():
+    """Region name Hyprland would load, read the way o.region() reads it.
+
+    $OMARCHY_REGION_FILE wins over /etc/omarchy/region, the first line is the
+    name, and a missing or blank file means "global". The name becomes a path
+    component, so it is checked against REGION_NAME_RE first; a name that is
+    not a plain identifier cannot match any module on Lua's package.path either,
+    so it yields "" (no region bindings) instead of escaping regions/.
+    """
+    path = os.environ.get("OMARCHY_REGION_FILE") or REGION_FILE_PATH
+    try:
+        raw = _read_bounded_regular_file(path, max_bytes=256)
+    except (OSError, UnicodeDecodeError):
+        raw = None
+    if raw:
+        lines = raw.splitlines()
+        name = lines[0].strip() if lines else ""
+        if name:
+            return name if REGION_NAME_RE.match(name) else ""
+    return "global"
+
+
+def _default_bindings_from_content(content, fname):
+    """Rows for every o.bind() statement in one shipped defaults file.
+
+    ``fname`` is the path relative to DEFAULT_BINDINGS_DIR ("regions/global.lua"
+    for a region file) and selects the row's ``file`` and category.
+    """
+    rows = []
+    is_region = fname.startswith("regions/")
+
+    cat = "General"
+    base = os.path.basename(fname).replace(".lua", "")
+    if is_region or base == "applications":
+        # Region files hold the preinstalled apps and web apps, pulled in by
+        # applications.lua.
+        cat = "Applications"
+    elif base == "tiling":
+        cat = "Window Management"
+    elif base == "media":
+        cat = "Media & Audio"
+    elif base == "utilities":
+        cat = "Menus & System"
+    elif base == "clipboard":
+        cat = "Clipboard"
+    elif base in ("voxtype", "dictation"):
+        cat = "AI & Voice"
+
+    for _unit_lines, unit_text, unit_is_comment in _lua_units(content.splitlines()):
+        if unit_is_comment or not unit_text:
+            continue
+        stripped = unit_text.strip()
+
+        parsed = _parse_bind_line(stripped)
+        if not parsed:
+            continue
+
+        raw_key, desc, action_raw, opts_raw = parsed
+        fn_name = _bind_fn(stripped)
+
+        norm_key = normalize_key_chord(raw_key)
+        # o.bind_toggle prefixes "omarchy-toggle-" itself, so the stored third
+        # argument is the toggle NAME. Rewriting it here made a re-emitted row
+        # run "omarchy-toggle-omarchy-toggle-bar".
+        if not desc:
+            desc = action_raw.strip('"\'')
+
+        is_release = opts_raw and ("on_release = true" in opts_raw or "on_release=true" in opts_raw)
+
+        decoded_cmd, _end, _ok = _read_lua_string((action_raw or "").strip(), 0)
+        rows.append({
+            "source": "default",
+            "file": fname,
+            "command": decoded_cmd if (_ok and decoded_cmd is not None
+                                       and not _is_raw_dispatcher(action_raw)) else "",
+            "key": norm_key,
+            "raw_key": raw_key,
+            "description": desc,
+            "action": action_raw,
+            "opts": opts_raw or "",
+            "fn": fn_name,
+            "category": cat,
+            "is_mouse": "mouse" in raw_key.lower() or "mouse" in (opts_raw or ""),
+            "is_release": is_release,
+        })
+    return rows
+
+
 def parse_default_bindings():
-    """Parse all default keybindings shipped with Omarchy."""
+    """Parse the default keybindings shipped with Omarchy, plus the active region's."""
     bindings = []
     if not os.path.isdir(DEFAULT_BINDINGS_DIR):
         return bindings
@@ -2591,59 +2683,27 @@ def parse_default_bindings():
         if content is None:
             continue
         total_read += len(content.encode("utf-8"))
+        bindings.extend(_default_bindings_from_content(content, fname))
 
-        for _unit_lines, unit_text, unit_is_comment in _lua_units(content.splitlines()):
-            if unit_is_comment or not unit_text:
-                continue
-            stripped = unit_text.strip()
-
-            parsed = _parse_bind_line(stripped)
-            if not parsed:
-                continue
-
-            raw_key, desc, action_raw, opts_raw = parsed
-            fn_name = _bind_fn(stripped)
-
-            norm_key = normalize_key_chord(raw_key)
-            # o.bind_toggle prefixes "omarchy-toggle-" itself, so the stored third
-            # argument is the toggle NAME. Rewriting it here made a re-emitted row
-            # run "omarchy-toggle-omarchy-toggle-bar".
-            if not desc:
-                desc = action_raw.strip('"\'')
-
-            cat = "General"
-            base = fname.replace(".lua", "")
-            if base == "applications":
-                cat = "Applications"
-            elif base == "tiling":
-                cat = "Window Management"
-            elif base == "media":
-                cat = "Media & Audio"
-            elif base == "utilities":
-                cat = "Menus & System"
-            elif base == "clipboard":
-                cat = "Clipboard"
-            elif base in ("voxtype", "dictation"):
-                cat = "AI & Voice"
-
-            is_release = opts_raw and ("on_release = true" in opts_raw or "on_release=true" in opts_raw)
-
-            decoded_cmd, _end, _ok = _read_lua_string((action_raw or "").strip(), 0)
-            bindings.append({
-                "source": "default",
-                "file": fname,
-                "command": decoded_cmd if (_ok and decoded_cmd is not None
-                                           and not _is_raw_dispatcher(action_raw)) else "",
-                "key": norm_key,
-                "raw_key": raw_key,
-                "description": desc,
-                "action": action_raw,
-                "opts": opts_raw or "",
-                "fn": fn_name,
-                "category": cat,
-                "is_mouse": "mouse" in raw_key.lower() or "mouse" in (opts_raw or ""),
-                "is_release": is_release,
-            })
+    # Region bindings (ChatGPT, YouTube, X, ...) live in regions/<region>.lua and
+    # are pulled in by applications.lua through require_optional.module(...).
+    # regions/ is a subdirectory, so the top-level walk above never saw them and
+    # a user bind on one of their chords armed both apps with no conflict shown.
+    # Parse only the file Hyprland itself would load: a cn machine gets cn.lua,
+    # not global.lua, and an unknown region (module not found) loads nothing.
+    if file_count < MAX_DIR_FILES and total_read <= MAX_TOTAL_READ:
+        region = _active_region()
+        if region:
+            rel_path = "regions/" + region + ".lua"
+            filepath = os.path.join(DEFAULT_BINDINGS_DIR, "regions", region + ".lua")
+            try:
+                content = _read_bounded_regular_file(filepath)
+            except (OSError, UnicodeDecodeError):
+                content = None
+            if content is not None:
+                size = len(content.encode("utf-8"))
+                if total_read + size <= MAX_TOTAL_READ:
+                    bindings.extend(_default_bindings_from_content(content, rel_path))
 
     return bindings
 
