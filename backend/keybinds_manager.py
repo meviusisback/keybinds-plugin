@@ -3520,7 +3520,7 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
                         require_absent=None, require_removal=False,
                         no_duplicate_keys=None, unbind_at_end=False,
                         remove_unbinds_only=None, unbinds_at_end=None,
-                        expected_stamp=None, proposed=None):
+                        keep_unbinds=None, expected_stamp=None, proposed=None):
     """Serialise and compare-and-swap a write to bindings.lua.
 
     The public entry point takes the exclusive writer lock, then delegates to
@@ -3550,6 +3550,7 @@ def write_user_bindings(lines_to_add=None, unbinds_to_add=None, keys_to_remove=N
             unbind_at_end=unbind_at_end,
             remove_unbinds_only=remove_unbinds_only,
             unbinds_at_end=unbinds_at_end,
+            keep_unbinds=keep_unbinds,
             expected_stamp=expected_stamp,
             proposed=proposed,
             _writer_lock=writer_lock,
@@ -3561,7 +3562,7 @@ def _write_user_bindings_locked(lines_to_add=None, unbinds_to_add=None, keys_to_
                                 require_absent=None, require_removal=False,
                                 no_duplicate_keys=None, unbind_at_end=False,
                                 remove_unbinds_only=None, unbinds_at_end=None,
-                                expected_stamp=None, proposed=None,
+                                keep_unbinds=None, expected_stamp=None, proposed=None,
                                 _writer_lock=None):
     """
     Safely modify ~/.config/hypr/bindings.lua.
@@ -3603,6 +3604,10 @@ def _write_user_bindings_locked(lines_to_add=None, unbinds_to_add=None, keys_to_
     MAX_FILE_BYTES the second call's bounded read refused its own input, leaving
     a live bind with no unbind while the panel reported "Not saved". One write
     closes that window: either the whole edit lands or nothing does.
+
+    ``keep_unbinds``: chords whose existing hl.unbind statements must survive this
+    write even though the chord is in ``keys_to_remove`` (a moved row leaving the
+    old chord's unbind state exactly as it was).
     """
     cfg_dir = os.path.dirname(USER_BINDINGS_PATH)
     preserve_identity = _written_bind_identity(preserve_entry) if preserve_entry else None
@@ -3692,6 +3697,7 @@ def _write_user_bindings_locked(lines_to_add=None, unbinds_to_add=None, keys_to_
 
     clean_keys = set(normalize_key_chord(k) for k in (keys_to_remove or []))
     unbind_only_keys = set(normalize_key_chord(k) for k in (remove_unbinds_only or []))
+    keep_unbind_keys = set(normalize_key_chord(k) for k in (keep_unbinds or []))
 
     # Which unbind units may be removed: an unbind on chord K that has NO bind on K
     # after it (the one Disable appends, and the hand-written one at the top of a
@@ -3770,7 +3776,7 @@ def _write_user_bindings_locked(lines_to_add=None, unbinds_to_add=None, keys_to_
                         "statement; refusing to edit it (split it into its "
                         "own line first)")
                 is_targeted = True
-            elif unbind_key and unbind_key in clean_keys:
+            elif unbind_key and unbind_key in clean_keys and unbind_key not in keep_unbind_keys:
                 if not _unit_is_single_statement(text):
                     raise ValueError(
                         "the line holding this chord also holds another "
@@ -4780,27 +4786,20 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
                 break
     binds = [bind_entry]
 
-    # Moving a row off the old chord removes its statements and unbinds. Only
-    # shadow a shipped default there again when the moved row was that default,
-    # another of the user's bindings remains on the chord, or the chord was
-    # deliberately disabled. An unrelated stock or regional default that merely
-    # shared the old chord must stay active once the custom row moves away.
+    # Moving a row off the old chord removes its statements but leaves the old
+    # chord's existing unbind state untouched: an unrelated stock or regional
+    # default that merely shared the chord stays active, and an existing
+    # hl.unbind there (override or disable) stays where the user put it. The
+    # only new old-chord unbind is for a shipped default that is itself moved:
+    # editing that row to another chord explicitly disables its old chord.
+    keep_unbinds = []
     if norm_old_key and norm_old_key != norm_key:
+        keep_unbinds.append(norm_old_key)
         old_defaults = [d for d in default_binds if d["key"] == norm_old_key]
         if old_defaults:
             moved_default = bool(previous_entry) and any(
                 _row_identity_matches(d, previous_entry) for d in old_defaults)
-            moved_ident = (_written_bind_identity(previous_entry)
-                           if previous_entry else None)
-            old_user_rows = [b for b in parse_user_bindings()["binds"]
-                             if b["key"] == norm_old_key]
-            other_live = any(
-                not (moved_ident is not None
-                     and _plain_value(row.get("description")) == moved_ident[0]
-                     and _identity_value(row.get("action")) == moved_ident[1])
-                for row in old_user_rows)
-            old_disabled = norm_old_key in _chords_disabled_by_unbind()
-            if moved_default or other_live or old_disabled:
+            if moved_default:
                 unbinds_to_add.append(norm_old_key)
 
     # Report a stale snapshot before the consent decision: the model an editor
@@ -4905,6 +4904,7 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
                             # an oversized file after the first had already committed
                             # a live bind with no unbind, while reporting "Not saved".
                             unbinds_at_end=[norm_key] if keep_disabled else None,
+                            keep_unbinds=keep_unbinds,
                             expected_stamp=expected_stamp, proposed=proposed)
     except ValueError as e:
         return {"success": False, "error": str(e)}
