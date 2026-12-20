@@ -4374,6 +4374,27 @@ class TestRegionDefaults(unittest.TestCase):
         self.assertEqual(1, content.count('hl.unbind("SUPER + SHIFT + A")'))
         self.assertIn('"Antigravity renamed"', content)
 
+    def test_moving_a_custom_row_off_a_region_chord_keeps_the_default_active(self):
+        # Moving a custom binding away from a chord it shared with an active
+        # regional default must not emit hl.unbind for the old chord: that
+        # disabled the unrelated stock ChatGPT shortcut.
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('o.bind("SUPER + SHIFT + A", "Antigravity", "agy")\n')
+        res = keybinds_manager.set_keybinding(
+            "SUPER + ALT + Z", "Antigravity", "agy", "",
+            old_key="SUPER + SHIFT + A", old_description="Antigravity",
+            old_command="agy")
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertNotIn('hl.unbind("SUPER + SHIFT + A")', content)
+        self.assertNotIn('o.bind("SUPER + SHIFT + A"', content)
+        self.assertIn('o.bind("SUPER + ALT + Z", "Antigravity"', content)
+        rows = {r["description"]: r for r in keybinds_manager.build_complete_model()["active"]
+                if r["key"] == "SUPER + SHIFT + A"}
+        self.assertIn("ChatGPT", rows)
+        self.assertEqual("default", rows["ChatGPT"]["status"])
+
     def test_region_default_can_be_disabled_and_enabled_like_any_other(self):
         with open(self.path, "w", encoding="utf-8") as f:
             f.write("")
