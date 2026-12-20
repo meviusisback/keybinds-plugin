@@ -492,14 +492,21 @@ class TestKeybindsBackend(unittest.TestCase):
             with open(tmp_path, "w") as f:
                 f.write("")
 
-            # First write with action A
-            keybinds_manager.set_keybinding(
+            # First write with action A: edit the shipped default row in place,
+            # naming that row by its description and action.
+            r1 = keybinds_manager.set_keybinding(
                 key="SUPER + F", description="Full screen", command="",
-                action='hl.dsp.window.fullscreen({ mode = "fullscreen" })', old_key="SUPER + F")
+                action='hl.dsp.window.fullscreen({ mode = "fullscreen" })', old_key="SUPER + F",
+                old_description="Full screen",
+                old_action='hl.dsp.window.fullscreen({ mode = "fullscreen" })')
+            self.assertTrue(r1["success"], r1)
             # In-place edit: same key + description, new action
-            keybinds_manager.set_keybinding(
+            r2 = keybinds_manager.set_keybinding(
                 key="SUPER + F", description="Full screen", command="",
-                action='hl.dsp.window.fullscreen({ mode = "maximized" })', old_key="SUPER + F")
+                action='hl.dsp.window.fullscreen({ mode = "maximized" })', old_key="SUPER + F",
+                old_description="Full screen",
+                old_action='hl.dsp.window.fullscreen({ mode = "fullscreen" })')
+            self.assertTrue(r2["success"], r2)
 
             with open(tmp_path) as f:
                 content = f.read()
@@ -1270,7 +1277,7 @@ class TestSecurityRegressions(unittest.TestCase):
                         'o.bind("SUPER + K", "Exec", "b")\n')
             keybinds_manager.set_keybinding(
                 "SUPER + K", "Exec v2", "kitty", "", "SUPER + K",
-                old_description="Exec", old_command="b")
+                old_description="Exec", old_command="b", confirm_override=True)
             lines = self._read().splitlines()
             unbind_at = lines.index('hl.unbind("SUPER + K")')
             binds_at = [i for i, l in enumerate(lines) if l.startswith("o.bind(")]
@@ -2081,7 +2088,8 @@ class TestRoundTenRegressions(unittest.TestCase):
         res = keybinds_manager.set_keybinding(
             "SUPER + W", "Close window", "hyprctl dispatch killactive", "",
             "SUPER + W", old_description="Close",
-            old_command="hyprctl dispatch killactive", old_action="")
+            old_command="hyprctl dispatch killactive", old_action="",
+            confirm_override=True)
         self.assertTrue(res["success"], res)
         lines = [l for l in self._read().splitlines() if l.strip()]
         unbind_at = next(i for i, l in enumerate(lines) if "hl.unbind" in l)
@@ -2209,16 +2217,19 @@ class TestRoundElevenRegressions(unittest.TestCase):
         res = keybinds_manager.enable_keybinding("SUPER + W")
         self.assertTrue(res["success"], res)
         rows = [r for r in self._rows() if r["key"] == "SUPER + W"]
-        # The user's binding is live again; the shipped default stays hidden by the
-        # shadow unbind (that is the point of keeping it).
+        # The user's binding is live again; with no hl.unbind left in the file the
+        # shipped default is live too, so both are listed and the collision shows.
         self.assertIn("custom", [r["status"] for r in rows])
-        self.assertTrue(any(r["status"] == "disabled" and r["default_key"] == "SUPER + W"
+        self.assertTrue(any(r["status"] == "default" and r["default_key"] == "SUPER + W"
                             for r in rows))
+        model = keybinds_manager.build_complete_model()
+        self.assertIn("SUPER + W", [c["key"] for c in model["conflicts"]])
         self.assertIn("killactive", self._read())
 
     def test_a_user_bind_on_a_two_default_chord_is_listed_once(self):
         with open(self.path, "w", encoding="utf-8") as f:
-            f.write('o.bind("ALT + TAB", "Focus on next window", hl.dsp.window.cycle_next())\n')
+            f.write('hl.unbind("ALT + TAB")\n'
+                    'o.bind("ALT + TAB", "Focus on next window", hl.dsp.window.cycle_next())\n')
         rows = [r for r in self._rows() if r["key"] == "ALT + TAB"]
         self.assertEqual(len(rows), 2, [(r["status"], r["description"]) for r in rows])
         self.assertEqual(len({r["description"] for r in rows}), 2)
@@ -2621,11 +2632,12 @@ class TestRoundSixteenAgreement(TestRoundTwelveRegressions):
         self._write("")
         keybinds_manager.set_keybinding("ALT + TAB", "Reveal active window on top (mine)",
                                         "my-activate",
-                                        old_action="hl.dsp.window.bring_to_top()")
+                                        old_action="hl.dsp.window.bring_to_top()",
+                                        confirm_override=True)
         res = keybinds_manager.set_keybinding(
             "ALT + TAB", "Focus on next window (mine)", "my-cycle",
             old_key="ALT + TAB", old_description="Focus on next window",
-            old_action="hl.dsp.window.cycle_next()")
+            old_action="hl.dsp.window.cycle_next()", confirm_override=True)
         self.assertTrue(res["success"], res)
         self.assertEqual(self._read().count('hl.unbind("ALT + TAB")'), 1)
 
@@ -4177,6 +4189,51 @@ class TestRegionDefaults(unittest.TestCase):
         descs = {r["description"] for r in self._rows()}
         self.assertIn("ChatGPT", descs)
 
+    def test_the_region_line_is_not_stripped_like_o_region(self):
+        # o.region() returns the raw first line, so anything a module name cannot
+        # hold — padding, a CR from CRLF, an embedded space — selects nothing.
+        for raw in ("   \n", " cn\n", "cn \n", "cn\r\n", "c n\n"):
+            with self.subTest(raw=raw):
+                self._set_region(raw)
+                self.assertEqual("", keybinds_manager._active_region(), repr(raw))
+                descs = {r["description"] for r in self._rows()}
+                self.assertNotIn("ChatGPT", descs)
+                self.assertNotIn("DeepSeek", descs)
+        # A final line without a newline is still the whole line.
+        self._set_region("cn")
+        self.assertEqual("cn", keybinds_manager._active_region())
+        self.assertIn("DeepSeek", {r["description"] for r in self._rows()})
+
+    def test_a_long_region_file_keeps_its_first_line(self):
+        # Only the first line chooses the region: a comment or padding after it
+        # must not push the file past a cap and flip the choice back to global.
+        self._set_region("cn\n" + "#" * 4096 + "\n")
+        self.assertEqual("cn", keybinds_manager._active_region())
+        self.assertIn("DeepSeek", {r["description"] for r in self._rows()})
+        # A first line that cannot be a region name selects nothing.
+        self._set_region("x" * 300 + "\n")
+        self.assertEqual("", keybinds_manager._active_region())
+        descs = {r["description"] for r in self._rows()}
+        self.assertNotIn("ChatGPT", descs)
+        self.assertNotIn("DeepSeek", descs)
+
+    def test_removed_preinstalls_marker_skips_the_region_defaults(self):
+        # applications.lua requires the region module only inside
+        # o.preinstalled_bindings_enabled(); the marker switches that off.
+        marker = os.path.join(self.dir, "preinstalls-removed")
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write("")
+        saved = keybinds_manager.PREINSTALLS_REMOVED_MARKER
+        keybinds_manager.PREINSTALLS_REMOVED_MARKER = marker
+        try:
+            descs = {r["description"] for r in self._rows()}
+            self.assertNotIn("ChatGPT", descs)
+            self.assertNotIn("DeepSeek", descs)
+            self.assertIn("Terminal", descs)
+        finally:
+            keybinds_manager.PREINSTALLS_REMOVED_MARKER = saved
+        self.assertIn("ChatGPT", {r["description"] for r in self._rows()})
+
     def test_an_unknown_region_loads_no_region_file(self):
         # require_optional skips a region module that does not exist: Hyprland
         # loads nothing, so the panel must not fall back to global either.
@@ -4236,9 +4293,8 @@ class TestRegionDefaults(unittest.TestCase):
         self.assertIn('o.bind("SUPER + SHIFT + A", "Antigravity"', content)
 
     def test_region_chords_are_part_of_the_conflict_graph(self):
-        # A shipped region row stays visible and tidily disabled once the user
-        # shadows the chord with an unbind; with no unbind the model still lists
-        # the region default, and two live binds on that chord are a conflict.
+        # With an unbind the region default is switched off and tidy; without
+        # one it is still live in Hyprland, so it shares the chord's conflict.
         with open(self.path, "w", encoding="utf-8") as f:
             f.write('hl.unbind("SUPER + SHIFT + A")\n'
                     'o.bind("SUPER + SHIFT + A", "Antigravity", "agy")\n')
@@ -4256,8 +4312,67 @@ class TestRegionDefaults(unittest.TestCase):
         model = keybinds_manager.build_complete_model()
         conflicts = {c["key"]: sorted(b["description"] for b in c["bindings"])
                      for c in model["conflicts"]}
-        self.assertEqual(["Antigravity", "Other"],
+        self.assertEqual(["Antigravity", "ChatGPT", "Other"],
                          conflicts.get("SUPER + SHIFT + A"))
+
+    def test_a_lone_user_bind_without_unbind_conflicts_with_the_region_default(self):
+        # Pre-upgrade file: a custom binding on a region chord and no hl.unbind.
+        # Hyprland fires the shipped ChatGPT binding too, so the model must keep
+        # it live and report the collision instead of marking it disabled.
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('o.bind("SUPER + SHIFT + A", "Antigravity", "agy")\n')
+        model = keybinds_manager.build_complete_model()
+        rows = {r["description"]: r for r in model["active"]
+                if r["key"] == "SUPER + SHIFT + A"}
+        self.assertEqual("default", rows["ChatGPT"]["status"])
+        self.assertEqual("custom", rows["Antigravity"]["status"])
+        conflicts = {c["key"]: sorted(b["description"] for b in c["bindings"])
+                     for c in model["conflicts"]}
+        self.assertEqual(["Antigravity", "ChatGPT"],
+                         conflicts.get("SUPER + SHIFT + A"))
+
+    def test_editing_a_custom_row_on_a_region_chord_needs_override_consent(self):
+        # In-place rename of an existing custom row used to skip the occupied
+        # check and silently write hl.unbind for the region default.
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('o.bind("SUPER + SHIFT + A", "Antigravity", "agy")\n')
+        refused = keybinds_manager.set_keybinding(
+            "SUPER + SHIFT + A", "Antigravity renamed", "agy", "",
+            old_key="SUPER + SHIFT + A", old_description="Antigravity",
+            old_command="agy")
+        self.assertFalse(refused["success"], refused)
+        self.assertTrue(refused.get("occupied"))
+        self.assertEqual(["ChatGPT"],
+                         [e["description"] for e in refused.get("occupied_by", [])])
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual('o.bind("SUPER + SHIFT + A", "Antigravity", "agy")\n',
+                             f.read())
+        res = keybinds_manager.set_keybinding(
+            "SUPER + SHIFT + A", "Antigravity renamed", "agy", "",
+            old_key="SUPER + SHIFT + A", old_description="Antigravity",
+            old_command="agy", confirm_override=True)
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn('hl.unbind("SUPER + SHIFT + A")', content)
+        self.assertIn('"Antigravity renamed"', content)
+        self.assertNotIn('"Antigravity"', content)
+
+    def test_editing_an_already_overridden_region_row_needs_no_second_consent(self):
+        # The file already unbound the region default; renaming the user's own
+        # row changes nothing about that, so no override prompt is raised.
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('hl.unbind("SUPER + SHIFT + A")\n'
+                    'o.bind("SUPER + SHIFT + A", "Antigravity", "agy")\n')
+        res = keybinds_manager.set_keybinding(
+            "SUPER + SHIFT + A", "Antigravity renamed", "agy", "",
+            old_key="SUPER + SHIFT + A", old_description="Antigravity",
+            old_command="agy")
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertEqual(1, content.count('hl.unbind("SUPER + SHIFT + A")'))
+        self.assertIn('"Antigravity renamed"', content)
 
     def test_region_default_can_be_disabled_and_enabled_like_any_other(self):
         with open(self.path, "w", encoding="utf-8") as f:

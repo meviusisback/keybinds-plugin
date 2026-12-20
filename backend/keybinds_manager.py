@@ -114,6 +114,10 @@ CACHE_DIR = os.path.expanduser("~/.cache/omarchy")
 # region the machine was installed for, and Hyprland loads regions/<name>.lua.
 REGION_FILE_PATH = "/etc/omarchy/region"
 REGION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+# helpers.lua o.preinstalled_bindings_enabled(): applications.lua only loads
+# the region module inside that check, so this marker turns region defaults off.
+PREINSTALLS_REMOVED_MARKER = os.path.expanduser(
+    "~/.local/state/omarchy/preinstalls-removed")
 
 # Standard modifier weights for consistent ordering
 MODIFIER_ORDER = {"SUPER": 1, "SHIFT": 2, "CTRL": 3, "CONTROL": 3, "ALT": 4}
@@ -911,31 +915,45 @@ def _row_identity_matches(row, entry) -> bool:
 
     Compared by value (description + action), not by chord alone: two bindings
     can share a chord, and the one being edited must not count as an obstacle.
+    When the caller passed no old action, the old command identifies the row.
     """
     if not row or not entry:
         return False
     row_desc = (row.get("description_raw", row.get("description", "")) or "").strip().lower()
     entry_desc = (entry.get("description", "") or "").strip().lower()
-    return (row_desc == entry_desc
-            and _identity_value(row.get("action")) == _identity_value(entry.get("action")))
+    if row_desc != entry_desc:
+        return False
+    entry_action = _identity_value(entry.get("action"))
+    row_action = _identity_value(row.get("action"))
+    if entry_action:
+        return row_action == entry_action
+    entry_cmd = _identity_value(entry.get("command"))
+    if not entry_cmd:
+        return not row_action
+    return entry_cmd in (_identity_value(row.get("command")), row_action)
 
 
 def _occupied_bindings(chord: str, previous_entry=None) -> list:
     """Existing bindings that this save would remove or shadow on ``chord``.
 
     The row being edited is excluded by identity. A shipped default still counts
-    when the chord is live (no trailing unbind), because every save on a default
-    chord emits ``hl.unbind`` and therefore removes it: that is an override and
-    needs the user's separate consent.
+    when the chord is live (no trailing unbind) and the user's file has not
+    already unbound it, because a save on a default chord emits ``hl.unbind``
+    and therefore removes it: that is an override and needs the user's separate
+    consent. A default the user's own ``hl.unbind`` already removed is not
+    occupied any more.
     """
     if not chord:
         return []
     occupied = []
     disabled = _chords_disabled_by_unbind()
     try:
-        user_rows = parse_user_bindings()["binds"]
+        user_state = parse_user_bindings()
+        user_rows = user_state["binds"]
+        unbound = user_state["unbinds"]
     except Exception:  # noqa: BLE001 — an unreadable file is already refused elsewhere
         user_rows = []
+        unbound = set()
     for row in user_rows:
         if row.get("key") != chord:
             continue
@@ -948,7 +966,7 @@ def _occupied_bindings(chord: str, previous_entry=None) -> list:
             "action": row.get("action", ""),
             "source": "user",
         })
-    if chord not in disabled:
+    if chord not in disabled and chord not in unbound:
         for default in parse_default_bindings():
             if normalize_key_chord(default.get("key", "")) != chord:
                 continue
@@ -2564,25 +2582,51 @@ def get_mouse_scroll_settings():
     return settings
 
 
+def _read_first_line(path: str, max_bytes: int = 256):
+    """First newline-delimited line of ``path``, never reading past the line.
+
+    Only the first line decides the region, so trailing content in the file
+    must not change the answer. Non-regular paths and FIFOs are refused like
+    every other read. A first line longer than ``max_bytes`` comes back
+    truncated, which can never match a valid region name.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunk = b""
+        while b"\n" not in chunk and len(chunk) <= max_bytes:
+            more = os.read(fd, max_bytes + 1 - len(chunk))
+            if not more:
+                break
+            chunk += more
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return chunk.split(b"\n", 1)[0].decode("utf-8", errors="replace")
+
+
 def _active_region():
     """Region name Hyprland would load, read the way o.region() reads it.
 
-    $OMARCHY_REGION_FILE wins over /etc/omarchy/region, the first line is the
-    name, and a missing or blank file means "global". The name becomes a path
-    component, so it is checked against REGION_NAME_RE first; a name that is
-    not a plain identifier cannot match any module on Lua's package.path either,
-    so it yields "" (no region bindings) instead of escaping regions/.
+    $OMARCHY_REGION_FILE wins over /etc/omarchy/region, and o.region() returns
+    the raw first line (``file:read("*l")``) unstripped: only a missing file or
+    an empty first line maps to "global". A name with stray whitespace, a CR or
+    any other character outside REGION_NAME_RE yields "" (no region bindings) —
+    the regex is deliberate hardening beyond Lua's unchecked require path,
+    which would build a module name from whatever the line says.
     """
     path = os.environ.get("OMARCHY_REGION_FILE") or REGION_FILE_PATH
-    try:
-        raw = _read_bounded_regular_file(path, max_bytes=256)
-    except (OSError, UnicodeDecodeError):
-        raw = None
-    if raw:
-        lines = raw.splitlines()
-        name = lines[0].strip() if lines else ""
-        if name:
-            return name if REGION_NAME_RE.match(name) else ""
+    line = _read_first_line(path)
+    if line:
+        return line if REGION_NAME_RE.match(line) else ""
     return "global"
 
 
@@ -2686,12 +2730,15 @@ def parse_default_bindings():
         bindings.extend(_default_bindings_from_content(content, fname))
 
     # Region bindings (ChatGPT, YouTube, X, ...) live in regions/<region>.lua and
-    # are pulled in by applications.lua through require_optional.module(...).
-    # regions/ is a subdirectory, so the top-level walk above never saw them and
-    # a user bind on one of their chords armed both apps with no conflict shown.
-    # Parse only the file Hyprland itself would load: a cn machine gets cn.lua,
-    # not global.lua, and an unknown region (module not found) loads nothing.
-    if file_count < MAX_DIR_FILES and total_read <= MAX_TOTAL_READ:
+    # are pulled in by applications.lua through require_optional.module(...)
+    # inside `if o.preinstalled_bindings_enabled() then`. regions/ is a
+    # subdirectory, so the top-level walk above never saw them and a user bind on
+    # one of their chords armed both apps with no conflict shown. Parse only the
+    # file Hyprland itself would load: a cn machine gets cn.lua, not global.lua;
+    # an unknown region (module not found) loads nothing; and the removed-
+    # preinstalls marker skips the require altogether.
+    if (file_count < MAX_DIR_FILES and total_read <= MAX_TOTAL_READ
+            and not os.path.exists(PREINSTALLS_REMOVED_MARKER)):
         region = _active_region()
         if region:
             rel_path = "regions/" + region + ".lua"
@@ -2823,6 +2870,7 @@ def build_complete_model():
     """
     default_binds = parse_default_bindings()
     user_state = parse_user_bindings()
+    disabled_chords = _chords_disabled_by_unbind()
 
     rebound_defaults_map = {}
     _emitted_rebound = set()
@@ -2880,6 +2928,12 @@ def build_complete_model():
         _candidates = [ub for ub in user_state["binds"]
                        if ub["key"] == k and id(ub) not in matched_user_rows
                        and not ub.get("_consumed_by_default")]
+        # Only an hl.unbind actually removes the shipped default: an o.bind on
+        # the same chord without one ADDS a binding, so the default stays live
+        # and both fire. Pairing the user row to the default (and hiding the
+        # default) is only true once the chord was unbound.
+        if k not in user_state["unbinds"]:
+            _candidates = []
         # Prefer the row that names THIS default: ALT+TAB carries two defaults, and
         # taking whichever came first labelled the user's row CUSTOM and re-listed the
         # real default as a phantom duplicate. An unmatched row waits for the default
@@ -2935,7 +2989,6 @@ def build_complete_model():
     # 2b. A chord carrying an hl.unbind is DISABLED in Hyprland, whatever its own
     #     statement says: Disable keeps the user's line (so Enable can bring it
     #     back), and that used to leave the row looking live with no Enable button.
-    disabled_chords = _chords_disabled_by_unbind()
     for item in all_active:
         if (item.get("status") in ("modified", "custom")
                 and item.get("key") in disabled_chords):
@@ -4636,14 +4689,6 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
         if any(d["key"] == norm_old_key for d in default_binds):
             unbinds_to_add.append(norm_old_key)
 
-    # hl.unbind(<chord>) removes every binding on that chord at the Hyprland
-    # level, so it is emitted only to shadow an Omarchy default. Emitting it on
-    # every save silently killed the sibling binding this code takes care to
-    # preserve in the file, which made the panel show bindings that no longer
-    # existed.
-    if any(d["key"] == norm_key for d in default_binds):
-        unbinds_to_add.append(norm_key)
-
     bind_entry = {
         "key": norm_key,
         # The chord as the user (or Omarchy) wrote it: normalization cannot
@@ -4750,38 +4795,69 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
     consent = _override_consent(confirm_override=confirm_override)
     overridden = []
     override_keys = []
-    if not in_place:
-        # Re-check the chord against the CURRENT file at save time, not against
-        # the panel's possibly stale model. Without explicit consent an occupied
-        # shortcut is left exactly as it is and reported back with its details.
-        occupied = _occupied_bindings(norm_key, previous_entry)
-        limited_sources = _unscanned_binding_sources()
-        if not consent and (occupied or limited_sources):
-            warning = ""
-            if limited_sources:
-                shown = ", ".join(os.path.basename(p) for p in limited_sources[:5])
-                warning = ("conflict detection is limited: these files can bind keys "
-                           "but are not parsed by this plugin (" + shown + "). "
-                           "Confirm the override before adding or moving a binding.")
-            if occupied:
-                warning = ("this shortcut is already bound; " + warning).strip()
-            return {
-                "success": False,
-                "occupied": True,
-                "requires_override": True,
-                "key": norm_key,
-                "existing": occupied,
-                "occupied_by": occupied,
-                "detection_limited": bool(limited_sources),
-                "unscanned_binding_sources": limited_sources,
-                "warning": warning,
-                "proposed": proposed,
-                "error": (warning or "this shortcut is already bound; confirm the "
-                          "override before replacing the existing binding"),
-            }
-        if consent:
+    # Re-check the chord against the CURRENT file at save time, not against
+    # the panel's possibly stale model. Without explicit consent an occupied
+    # shortcut is left exactly as it is and reported back with its details.
+    # This runs for in-place edits too: the row being edited is excluded by
+    # identity, but a shipped default now sitting on its chord is not, so the
+    # save cannot quietly switch that default off. An in-place edit only
+    # replaces its own row, so a limited-detection warning alone does not block
+    # it.
+    occupied = _occupied_bindings(norm_key, previous_entry)
+    if in_place:
+        # An in-place edit only replaces its own row: the chord's other user
+        # bindings stay (the writer preserves them by identity). What it can
+        # still remove is a shipped default, through the hl.unbind the save
+        # would emit.
+        occupied = [o for o in occupied if o.get("source") == "default"]
+    limited_sources = _unscanned_binding_sources()
+    if not consent and (occupied or (limited_sources and not in_place)):
+        warning = ""
+        if limited_sources:
+            shown = ", ".join(os.path.basename(p) for p in limited_sources[:5])
+            warning = ("conflict detection is limited: these files can bind keys "
+                       "but are not parsed by this plugin (" + shown + "). "
+                       "Confirm the override before adding or moving a binding.")
+        if occupied:
+            warning = ("this shortcut is already bound; " + warning).strip()
+        return {
+            "success": False,
+            "occupied": True,
+            "requires_override": True,
+            "key": norm_key,
+            "existing": occupied,
+            "occupied_by": occupied,
+            "detection_limited": bool(limited_sources),
+            "unscanned_binding_sources": limited_sources,
+            "warning": warning,
+            "proposed": proposed,
+            "error": (warning or "this shortcut is already bound; confirm the "
+                      "override before replacing the existing binding"),
+        }
+    if consent:
+        # An in-place edit replaces only its own row: never hand the writer
+        # licence to delete the chord's other user bindings by key.
+        if not in_place:
             override_keys = [norm_key]
-            overridden = occupied
+        overridden = occupied
+
+    # hl.unbind(<chord>) removes every binding on that chord at the Hyprland
+    # level, so it is emitted only to shadow an Omarchy default. Emitting it on
+    # every save silently killed the sibling binding this code takes care to
+    # preserve in the file, which made the panel show bindings that no longer
+    # existed. For a shipped default it needs the user's override consent —
+    # unless the default is the row being edited itself (editing a default row
+    # in place) or its chord was already unbound by the user.
+    defaults_on_chord = [d for d in default_binds if d["key"] == norm_key]
+    if defaults_on_chord:
+        editing_default_row = bool(previous_entry) and any(
+            _row_identity_matches(d, previous_entry) for d in defaults_on_chord)
+        try:
+            chord_was_unbound = norm_key in parse_user_bindings()["unbinds"]
+        except Exception:  # noqa: BLE001 — an unreadable file is refused elsewhere
+            chord_was_unbound = False
+        if consent or editing_default_row or chord_was_unbound:
+            unbinds_to_add.append(norm_key)
     try:
         write_result = write_user_bindings(
                             lines_to_add=binds, unbinds_to_add=unbinds_to_add, keys_to_remove=keys_to_clean,
