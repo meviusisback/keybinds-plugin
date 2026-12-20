@@ -4686,8 +4686,6 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
 
     if norm_old_key and norm_old_key != norm_key:
         keys_to_clean.append(norm_old_key)
-        if any(d["key"] == norm_old_key for d in default_binds):
-            unbinds_to_add.append(norm_old_key)
 
     bind_entry = {
         "key": norm_key,
@@ -4781,6 +4779,29 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
                     bind_entry["opts_literal"] = row.get("opts") or ""
                 break
     binds = [bind_entry]
+
+    # Moving a row off the old chord removes its statements and unbinds. Only
+    # shadow a shipped default there again when the moved row was that default,
+    # another of the user's bindings remains on the chord, or the chord was
+    # deliberately disabled. An unrelated stock or regional default that merely
+    # shared the old chord must stay active once the custom row moves away.
+    if norm_old_key and norm_old_key != norm_key:
+        old_defaults = [d for d in default_binds if d["key"] == norm_old_key]
+        if old_defaults:
+            moved_default = bool(previous_entry) and any(
+                _row_identity_matches(d, previous_entry) for d in old_defaults)
+            moved_ident = (_written_bind_identity(previous_entry)
+                           if previous_entry else None)
+            old_user_rows = [b for b in parse_user_bindings()["binds"]
+                             if b["key"] == norm_old_key]
+            other_live = any(
+                not (moved_ident is not None
+                     and _plain_value(row.get("description")) == moved_ident[0]
+                     and _identity_value(row.get("action")) == moved_ident[1])
+                for row in old_user_rows)
+            old_disabled = norm_old_key in _chords_disabled_by_unbind()
+            if moved_default or other_live or old_disabled:
+                unbinds_to_add.append(norm_old_key)
 
     # Report a stale snapshot before the consent decision: the model an editor
     # used to decide "occupied" may itself be out of date. This pre-lock read is
