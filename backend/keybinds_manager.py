@@ -2885,7 +2885,8 @@ def build_complete_model():
         # disable or reset that binding.
         matched = next(
             (d for d in default_binds
-             if d["action"] == ub["action"] and d["key"] in user_state["unbinds"]),
+             if d["action"] == ub["action"] and d["key"] in user_state["unbinds"]
+             and ub["key"] != d["key"]),
             None
         )
         if matched and matched["key"] not in rebound_defaults_map:
@@ -2915,9 +2916,25 @@ def build_complete_model():
                 item["default_action"] = matched_default.get("action", "")
                 all_active.append(item)
             if d.get("action") != matched_default.get("action"):
-                # The OTHER default on this chord is dead now: the chord carries one
-                # user bind and an unbind. Keep it listed so it can be seen and
-                # reset instead of vanishing from the panel.
+                # The OTHER default on this chord: a moved default's unbind kills it
+                # unless the file re-emits it after the unbind to keep it live (what
+                # moving one row of a multi-default chord writes).
+                _kept_row = next(
+                    (ub for ub in user_state["binds"]
+                     if ub["key"] == k and id(ub) not in matched_user_rows
+                     and _identity_value(ub.get("action")) == _identity_value(d.get("action"))
+                     and (ub.get("description") or "").strip().lower()
+                     == (d.get("description") or "").strip().lower()),
+                    None)
+                if _kept_row is not None and k not in disabled_chords:
+                    matched_user_rows.add(id(_kept_row))
+                    kept = dict(d)
+                    kept["status"] = "default"
+                    kept["default_key"] = k
+                    all_active.append(kept)
+                    continue
+                # Otherwise it is dead now: keep it listed disabled so it can be
+                # seen and reset instead of vanishing from the panel.
                 sibling = dict(d)
                 sibling["status"] = "disabled"
                 sibling["disabled_row"] = True
@@ -4800,7 +4817,27 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
             moved_default = bool(previous_entry) and any(
                 _row_identity_matches(d, previous_entry) for d in old_defaults)
             if moved_default:
-                unbinds_to_add.append(norm_old_key)
+                user_state = parse_user_bindings()
+                if norm_old_key not in user_state["unbinds"]:
+                    unbinds_to_add.append(norm_old_key)
+                    # A chord-global unbind also stops the other shipped defaults
+                    # on that chord, so re-emit the unedited siblings after it.
+                    live_user_rows = [b for b in user_state["binds"]
+                                      if b["key"] == norm_old_key]
+                    for sibling in old_defaults:
+                        if _row_identity_matches(sibling, previous_entry):
+                            continue
+                        if any(_row_identity_matches(sibling, row) for row in live_user_rows):
+                            continue
+                        binds.append({
+                            "key": sibling["key"],
+                            "raw_key": sibling.get("raw_key", ""),
+                            "description": sibling.get("description", ""),
+                            "command": sibling.get("command", ""),
+                            "action": sibling.get("action", ""),
+                            "opts_literal": sibling.get("opts", "") or "",
+                            "fn_name": sibling.get("fn") or "o.bind",
+                        })
 
     # Report a stale snapshot before the consent decision: the model an editor
     # used to decide "occupied" may itself be out of date. This pre-lock read is
