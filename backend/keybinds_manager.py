@@ -2877,25 +2877,26 @@ def build_complete_model():
     matched_user_rows = set()  # id() of the rows paired as a moved override
     matched_user_bind_keys = set()  # the chords they left, for conflict bookkeeping
 
-    for ub in user_state["binds"]:
-        # A default counts as MOVED only when it is really gone from Hyprland: its
-        # own chord carries an hl.unbind AND the same action moved to this row. A
-        # second chord added for an action still bound at its default chord is an
-        # ADDITION, and hiding the live default row made it impossible to see,
-        # disable or reset that binding.
-        matched = next(
-            (d for d in default_binds
-             if d["action"] == ub["action"] and d["key"] in user_state["unbinds"]
-             and ub["key"] != d["key"]),
-            None
-        )
-        if matched and matched["key"] not in rebound_defaults_map:
-            # One default row can stand for one moved binding: a second user row
-            # with the same action must stay visible as its own custom row instead
-            # of silently disappearing from the model.
-            rebound_defaults_map[matched["key"]] = (ub, matched)
-            matched_user_rows.add(id(ub))
-            matched_user_bind_keys.add(ub["key"])
+    for _pass in (False, True):
+        for ub in user_state["binds"]:
+            if id(ub) in matched_user_rows:
+                continue
+            # Different-chord rows (a default that moved away) claim their default
+            # first; a same-chord row pairs only with a default that was not moved,
+            # so a renamed in-place override keeps its 'modified' status and Reset.
+            matched = next(
+                (d for d in default_binds
+                 if d["action"] == ub["action"] and d["key"] in user_state["unbinds"]
+                 and ((ub["key"] != d["key"]) if not _pass else (ub["key"] == d["key"]))),
+                None
+            )
+            if matched and matched["key"] not in rebound_defaults_map:
+                # One default row can stand for one moved binding: a second user row
+                # with the same action must stay visible as its own custom row instead
+                # of silently disappearing from the model.
+                rebound_defaults_map[matched["key"]] = (ub, matched)
+                matched_user_rows.add(id(ub))
+                matched_user_bind_keys.add(ub["key"])
 
     all_active = []
 
@@ -4824,20 +4825,42 @@ def set_keybinding(key: str, description: str, command: str, action: str = "", o
                     # on that chord, so re-emit the unedited siblings after it.
                     live_user_rows = [b for b in user_state["binds"]
                                       if b["key"] == norm_old_key]
+                    live_actions = {_identity_value(b.get("action"))
+                                    for b in live_user_rows}
                     for sibling in old_defaults:
                         if _row_identity_matches(sibling, previous_entry):
                             continue
-                        if any(_row_identity_matches(sibling, row) for row in live_user_rows):
+                        sibling_action = _identity_value(sibling.get("action"))
+                        if sibling_action and sibling_action in live_actions:
+                            # An existing user row on this chord already carries
+                            # this action (even under a renamed description).
                             continue
-                        binds.append({
+                        sibling_action_raw = (sibling.get("action") or "").strip()
+                        sibling_fn = sibling.get("fn") or "o.bind"
+                        sibling_entry = {
                             "key": sibling["key"],
                             "raw_key": sibling.get("raw_key", ""),
                             "description": sibling.get("description", ""),
                             "command": sibling.get("command", ""),
                             "action": sibling.get("action", ""),
                             "opts_literal": sibling.get("opts", "") or "",
-                            "fn_name": sibling.get("fn") or "o.bind",
-                        })
+                            "fn_name": sibling_fn,
+                        }
+                        if _pure_literal(sibling_action_raw) is not None:
+                            # Preserve the stored literal, so a toggle keeps its
+                            # o.bind_toggle call instead of becoming a plain command.
+                            sibling_entry["action_literal"] = sibling_action_raw
+                        elif sibling_fn in ("o.bind_toggle", "o.bind_hold"):
+                            return {
+                                "success": False,
+                                "error": ("refusing to move this default: its "
+                                          + sibling_fn + " sibling '"
+                                          + str(sibling.get("description", ""))
+                                          + "' cannot be re-emitted safely"),
+                            }
+                        binds.append(sibling_entry)
+                        if sibling_action:
+                            live_actions.add(sibling_action)
 
     # Report a stale snapshot before the consent decision: the model an editor
     # used to decide "occupied" may itself be out of date. This pre-lock read is

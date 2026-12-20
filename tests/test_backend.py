@@ -4503,6 +4503,78 @@ class TestRegionDefaults(unittest.TestCase):
         self.assertIn("hl['unbind']('SUPER + RETURN')", content)
         self.assertNotIn('hl.unbind("SUPER + RETURN")', content)
 
+    def test_moving_a_default_does_not_duplicate_a_renamed_sibling_row(self):
+        # A user row on the old chord with the sibling's action but a renamed
+        # description already keeps that action alive; do not re-emit the
+        # canonical sibling on top of it.
+        self._write_region(
+            "global",
+            'o.bind("SUPER + SHIFT + A", "Next window", hl.dsp.window.cycle_next())\n'
+            'o.bind("SUPER + SHIFT + A", "Prev window", hl.dsp.window.cycle_prev())\n')
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('o.bind("SUPER + SHIFT + A", "My prev", hl.dsp.window.cycle_prev())\n')
+        res = keybinds_manager.set_keybinding(
+            "SUPER + ALT + Z", "Next window", "", "hl.dsp.window.cycle_next()",
+            old_key="SUPER + SHIFT + A", old_description="Next window",
+            old_action="hl.dsp.window.cycle_next()")
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertEqual(1, content.count("hl.dsp.window.cycle_prev()"))
+        self.assertIn('o.bind("SUPER + SHIFT + A", "My prev", hl.dsp.window.cycle_prev())', content)
+        self.assertNotIn('"Prev window"', content)
+
+    def test_moving_a_default_keeps_toggle_and_hold_siblings_verbatim(self):
+        self._write_region(
+            "global",
+            'o.bind("SUPER + SHIFT + A", "Move me", hl.dsp.window.cycle_next())\n'
+            'o.bind_toggle("SUPER + SHIFT + A", "Toggle thing", "mything")\n'
+            'o.bind_hold("SUPER + SHIFT + A", "Hold start", "start-cmd", '
+            '"Hold stop", "stop-cmd", { locked = true })\n')
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("")
+        res = keybinds_manager.set_keybinding(
+            "SUPER + ALT + Z", "Move me", "", "hl.dsp.window.cycle_next()",
+            old_key="SUPER + SHIFT + A", old_description="Move me",
+            old_action="hl.dsp.window.cycle_next()")
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn('o.bind_toggle("SUPER + SHIFT + A", "Toggle thing", "mything")', content)
+        self.assertNotIn('o.bind("SUPER + SHIFT + A", "Toggle thing"', content)
+        self.assertIn('o.bind_hold("SUPER + SHIFT + A", "Hold start", "start-cmd"', content)
+        self.assertIn('"stop-cmd"', content)
+
+    def test_moving_a_default_refuses_a_toggle_sibling_it_cannot_reemit_safely(self):
+        self._write_region(
+            "global",
+            'o.bind("SUPER + SHIFT + A", "Move me", hl.dsp.window.cycle_next())\n'
+            'o.bind_toggle("SUPER + SHIFT + A", "Toggle odd", hl.dsp.bar.toggle())\n')
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("")
+        res = keybinds_manager.set_keybinding(
+            "SUPER + ALT + Z", "Move me", "", "hl.dsp.window.cycle_next()",
+            old_key="SUPER + SHIFT + A", old_description="Move me",
+            old_action="hl.dsp.window.cycle_next()")
+        self.assertFalse(res["success"], res)
+        self.assertIn("o.bind_toggle", res["error"])
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual("", f.read())
+
+    def test_a_renamed_in_place_override_keeps_modified_status_and_reset(self):
+        self._write_region(
+            "global",
+            self.GLOBAL_LUA
+            + 'o.bind("SUPER + SHIFT + A", "Cycle windows", hl.dsp.window.cycle_next())\n')
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('hl.unbind("SUPER + SHIFT + A")\n'
+                    'o.bind("SUPER + SHIFT + A", "My cycle", hl.dsp.window.cycle_next())\n')
+        rows = {(r["key"], r["description"]): r
+                for r in keybinds_manager.build_complete_model()["active"]}
+        row = rows[("SUPER + SHIFT + A", "My cycle")]
+        self.assertEqual("modified", row["status"])
+        self.assertTrue(row["can_reset"])
+
     def test_region_default_can_be_disabled_and_enabled_like_any_other(self):
         with open(self.path, "w", encoding="utf-8") as f:
             f.write("")
