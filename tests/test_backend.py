@@ -4444,6 +4444,137 @@ class TestRegionDefaults(unittest.TestCase):
         self.assertEqual("disabled", rows["ChatGPT"]["status"])
         self.assertEqual("custom", rows["Other"]["status"])
 
+    def test_moving_one_default_off_a_two_default_chord_keeps_the_sibling_active(self):
+        # Moving one shipped default off a chord carrying two defaults must not
+        # leave the unedited sibling dead: the chord unbind is followed by a
+        # user bind restoring that sibling, and the model reports it active.
+        self._write_region("global", self.GLOBAL_LUA
+                           + 'o.bind("SUPER + SHIFT + A", "Cycle windows", '
+                           'hl.dsp.window.cycle_next())\n')
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("")
+        res = keybinds_manager.set_keybinding(
+            "SUPER + ALT + Z", "Cycle windows", "",
+            "hl.dsp.window.cycle_next()",
+            old_key="SUPER + SHIFT + A", old_description="Cycle windows",
+            old_action="hl.dsp.window.cycle_next()")
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertEqual(1, content.count('hl.unbind("SUPER + SHIFT + A")'))
+        self.assertIn('o.bind("SUPER + ALT + Z", "Cycle windows"', content)
+        self.assertIn('o.bind("SUPER + SHIFT + A", "ChatGPT"', content)
+        rows = {(r["key"], r["description"]): r
+                for r in keybinds_manager.build_complete_model()["active"]}
+        self.assertEqual("modified", rows[("SUPER + ALT + Z", "Cycle windows")]["status"])
+        self.assertEqual("default", rows[("SUPER + SHIFT + A", "ChatGPT")]["status"])
+        self.assertNotIn(("SUPER + SHIFT + A", "Cycle windows"), rows)
+
+    def test_a_reemitted_sibling_row_is_not_mistaken_for_the_moved_default(self):
+        # Written in either order after the chord unbind, a sibling row on the
+        # old chord stays the shipped default while the moved row is recognised
+        # at its new chord.
+        self._write_region("global", self.GLOBAL_LUA
+                           + 'o.bind("SUPER + SHIFT + A", "Cycle windows", '
+                           'hl.dsp.window.cycle_next())\n')
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('hl.unbind("SUPER + SHIFT + A")\n'
+                    'o.bind("SUPER + SHIFT + A", "ChatGPT", '
+                    '{ webapp = "https://chatgpt.com" })\n'
+                    'o.bind("SUPER + ALT + Z", "Cycle windows", '
+                    'hl.dsp.window.cycle_next())\n')
+        rows = {(r["key"], r["description"]): r
+                for r in keybinds_manager.build_complete_model()["active"]}
+        self.assertEqual("modified", rows[("SUPER + ALT + Z", "Cycle windows")]["status"])
+        self.assertEqual("default", rows[("SUPER + SHIFT + A", "ChatGPT")]["status"])
+        self.assertNotIn(("SUPER + SHIFT + A", "Cycle windows"), rows)
+
+    def test_moving_a_default_does_not_duplicate_an_existing_variant_unbind(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("hl['unbind']('SUPER + RETURN')\n")
+        res = keybinds_manager.set_keybinding(
+            "SUPER + ALT + Q", "Terminal", "", "o.launch_terminal()",
+            old_key="SUPER + RETURN", old_description="Terminal",
+            old_action="o.launch_terminal()")
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertEqual(1, content.count("SUPER + RETURN"))
+        self.assertIn("hl['unbind']('SUPER + RETURN')", content)
+        self.assertNotIn('hl.unbind("SUPER + RETURN")', content)
+
+    def test_moving_a_default_does_not_duplicate_a_renamed_sibling_row(self):
+        # A user row on the old chord with the sibling's action but a renamed
+        # description already keeps that action alive; do not re-emit the
+        # canonical sibling on top of it.
+        self._write_region(
+            "global",
+            'o.bind("SUPER + SHIFT + A", "Next window", hl.dsp.window.cycle_next())\n'
+            'o.bind("SUPER + SHIFT + A", "Prev window", hl.dsp.window.cycle_prev())\n')
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('o.bind("SUPER + SHIFT + A", "My prev", hl.dsp.window.cycle_prev())\n')
+        res = keybinds_manager.set_keybinding(
+            "SUPER + ALT + Z", "Next window", "", "hl.dsp.window.cycle_next()",
+            old_key="SUPER + SHIFT + A", old_description="Next window",
+            old_action="hl.dsp.window.cycle_next()")
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertEqual(1, content.count("hl.dsp.window.cycle_prev()"))
+        self.assertIn('o.bind("SUPER + SHIFT + A", "My prev", hl.dsp.window.cycle_prev())', content)
+        self.assertNotIn('"Prev window"', content)
+
+    def test_moving_a_default_keeps_toggle_and_hold_siblings_verbatim(self):
+        self._write_region(
+            "global",
+            'o.bind("SUPER + SHIFT + A", "Move me", hl.dsp.window.cycle_next())\n'
+            'o.bind_toggle("SUPER + SHIFT + A", "Toggle thing", "mything")\n'
+            'o.bind_hold("SUPER + SHIFT + A", "Hold start", "start-cmd", '
+            '"Hold stop", "stop-cmd", { locked = true })\n')
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("")
+        res = keybinds_manager.set_keybinding(
+            "SUPER + ALT + Z", "Move me", "", "hl.dsp.window.cycle_next()",
+            old_key="SUPER + SHIFT + A", old_description="Move me",
+            old_action="hl.dsp.window.cycle_next()")
+        self.assertTrue(res["success"], res)
+        with open(self.path, encoding="utf-8") as f:
+            content = f.read()
+        self.assertIn('o.bind_toggle("SUPER + SHIFT + A", "Toggle thing", "mything")', content)
+        self.assertNotIn('o.bind("SUPER + SHIFT + A", "Toggle thing"', content)
+        self.assertIn('o.bind_hold("SUPER + SHIFT + A", "Hold start", "start-cmd"', content)
+        self.assertIn('"stop-cmd"', content)
+
+    def test_moving_a_default_refuses_a_toggle_sibling_it_cannot_reemit_safely(self):
+        self._write_region(
+            "global",
+            'o.bind("SUPER + SHIFT + A", "Move me", hl.dsp.window.cycle_next())\n'
+            'o.bind_toggle("SUPER + SHIFT + A", "Toggle odd", hl.dsp.bar.toggle())\n')
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("")
+        res = keybinds_manager.set_keybinding(
+            "SUPER + ALT + Z", "Move me", "", "hl.dsp.window.cycle_next()",
+            old_key="SUPER + SHIFT + A", old_description="Move me",
+            old_action="hl.dsp.window.cycle_next()")
+        self.assertFalse(res["success"], res)
+        self.assertIn("o.bind_toggle", res["error"])
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual("", f.read())
+
+    def test_a_renamed_in_place_override_keeps_modified_status_and_reset(self):
+        self._write_region(
+            "global",
+            self.GLOBAL_LUA
+            + 'o.bind("SUPER + SHIFT + A", "Cycle windows", hl.dsp.window.cycle_next())\n')
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write('hl.unbind("SUPER + SHIFT + A")\n'
+                    'o.bind("SUPER + SHIFT + A", "My cycle", hl.dsp.window.cycle_next())\n')
+        rows = {(r["key"], r["description"]): r
+                for r in keybinds_manager.build_complete_model()["active"]}
+        row = rows[("SUPER + SHIFT + A", "My cycle")]
+        self.assertEqual("modified", row["status"])
+        self.assertTrue(row["can_reset"])
+
     def test_region_default_can_be_disabled_and_enabled_like_any_other(self):
         with open(self.path, "w", encoding="utf-8") as f:
             f.write("")
